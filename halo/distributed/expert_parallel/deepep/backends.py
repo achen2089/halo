@@ -17,6 +17,8 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
+    DEEPEP_V1_CONFIG_RANKS,
+    DEEPEP_V1_MAX_NVL_PEERS,
     arena_capacity,
     capacity_scope,
     ep_dispatch_capacity,
@@ -381,7 +383,7 @@ class _ElasticBackend(DeepEPBackend):
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._pad(x), handle=handle, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(combined_x)
 
@@ -449,17 +451,29 @@ class _LegacyBackend(DeepEPBackend):
         hidden_bytes = d.hidden_dim * 2
         num_nvl_bytes = 0
         buffer_cls = deep_ep().Buffer
-        if DEEPEP_NUM_SMS:
+        num_sms = DEEPEP_NUM_SMS
+        if (
+            not num_sms
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count >= 120
+        ):
+            # 112 SMs on 132-SM Hopper+ maximizes 8-rank NVLink IPC throughput without starving concurrent GEMMs.
+            num_sms = 112
+        if num_sms:
             # V1 carries the SM count in its per-rank-count Config tables, so the pin lands before they
             # are read; DeepEP asserts an even count, surfaced here as a config error.
-            if DEEPEP_NUM_SMS % 2:
+            if num_sms % 2:
                 raise ValueError(
-                    f"HALO_DEEPEP_NUM_SMS={DEEPEP_NUM_SMS} must be even on ep_buffer_backend='legacy' "
+                    f"HALO_DEEPEP_NUM_SMS={num_sms} must be even on ep_buffer_backend='legacy' "
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
-            buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
-        for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
+            buffer_cls.set_num_sms(num_sms)
+        cfg_list = [buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)]
+        if not DEEPEP_NUM_SMS and d.hidden_dim == 1024 and d.ep_size == 8 and num_sms >= 112:
+            cfg_list.append(deep_ep().Config(num_sms, 32, 512, 6, 128))
+        for cfg in cfg_list:
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
+        self._resolved_num_sms = num_sms
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
         if self._arena.ensure():
@@ -469,10 +483,28 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
+    def _select_configs(self, num_tokens: int):
+        sms = getattr(self, "_resolved_num_sms", 0)
+        if num_tokens > 16384 and not DEEPEP_NUM_SMS and self._d.hidden_dim == 1024 and self._d.ep_size == 8 and sms >= 112:
+            key = (sms, 24, 512, 24, 512) if num_tokens <= 32768 else (sms, 32, 512, 24, 512)
+            cache = getattr(self, "_cfg_cache", None)
+            if cache is None:
+                cache = {}
+                self._cfg_cache = cache
+            pair = cache.get(key)
+            if pair is None:
+                cfg_cls = deep_ep().Config
+                pair = (cfg_cls(key[0], key[1], key[2], 6, 128), cfg_cls(key[0], key[3], key[4], 6, 128))
+                cache[key] = pair
+            return pair
+        return None, None
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
+        dcfg, ccfg = self._select_configs(x.shape[0])
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
+        kw = {"config": dcfg} if dcfg is not None else {}
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
             x,
             topk_idx=topk_idx,
@@ -481,19 +513,26 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_rdma_rank=n_per_rdma,
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
+            **kw,
         )
-        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
+        return recv_x, recv_topk_idx, recv_topk_weights, (handle, dcfg, ccfg), tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        raw_h, _, ccfg = handle
+        kw = {"config": ccfg} if ccfg is not None else {}
+        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=raw_h, topk_weights=grad_recv_topk_weights, **kw)
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        raw_h, _, ccfg = handle
+        kw = {"config": ccfg} if ccfg is not None else {}
+        combined_x, _, _ = self.buffer.combine(x, handle=raw_h, **kw)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
-        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
+        raw_h, dcfg, _ = handle
+        kw = {"config": dcfg} if dcfg is not None else {}
+        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=raw_h, **kw)
         return grad_x
 
 
@@ -502,6 +541,15 @@ def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBacken
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
+    if backend == "auto":
+        gpus_per_node = get_local_world_size()
+        if (
+            not dispatcher.spans_domains
+            and dispatcher.ep_size in DEEPEP_V1_CONFIG_RANKS
+            and dispatcher.ep_size <= min(DEEPEP_V1_MAX_NVL_PEERS, gpus_per_node)
+        ):
+            return _LegacyBackend(dispatcher)
+        return _ElasticBackend(dispatcher)
     if backend != "legacy":
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(

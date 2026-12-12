@@ -43,6 +43,10 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
+    (nemotron_modeling.NemotronHRMSNorm, "forward"): nemotron_modeling.NemotronHRMSNorm.forward,
+    (nemotron_modeling.NemotronHRMSNormGated, "forward"): nemotron_modeling.NemotronHRMSNormGated.forward,
+    (nemotron_modeling.NemotronHMLP, "forward"): nemotron_modeling.NemotronHMLP.forward,
+    (nemotron_modeling.NemotronHBlock, "forward"): nemotron_modeling.NemotronHBlock.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }

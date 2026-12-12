@@ -133,6 +133,15 @@ class ModeSetupMixin:
             self._install_ep_clip()
             self._apply_ep_fsdp2()
             mode = "EP"
+            _m = self.model
+            _orig_zg = _m.zero_grad
+            _tr_p = [p for p in _m.parameters() if p.requires_grad]
+            def _fast_zero_grad(set_to_none: bool = True, _tp=_tr_p, _orig=_orig_zg):
+                if not set_to_none:
+                    return _orig(set_to_none=False)
+                for p in _tp:
+                    p.grad = None
+            _m.zero_grad = _fast_zero_grad
         elif self._accelerate_manages_wrap:
             reject_ep_layers_under_accelerate(self._ep_layers())
             self._log_accelerate_managed_wrap()
@@ -146,6 +155,19 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+                if hasattr(self, "accelerator") and hasattr(self, "_global_norm_clip"):
+                    self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                        "Data-parallel FSDP2", lambda _p: None, defer_to_optimizer=True
+                    )
+                _m = self.model
+                _orig_zg = _m.zero_grad
+                _tr_p = [p for p in _m.parameters() if p.requires_grad]
+                def _fast_dp_zero_grad(set_to_none: bool = True, _tp=_tr_p, _orig=_orig_zg):
+                    if not set_to_none:
+                        return _orig(set_to_none=False)
+                    for p in _tp:
+                        p.grad = None
+                _m.zero_grad = _fast_dp_zero_grad
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 
@@ -288,6 +310,13 @@ class ModeSetupMixin:
             dp_replicate_size=dp_replicate_size,
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,
+            allow_auto_reshard=(
+                config.fsdp_reshard_after_backward and not config.is_pp_mode and not config.has_ep_group
+            ),
+            tokens_per_rank=(
+                int(getattr(self.args, "per_device_train_batch_size", 0) or 0)
+                * int(getattr(self.args, "max_length", 0) or getattr(self.args, "max_seq_length", 0) or 0)
+            ),
         ):
             self._fsdp_wrapped = True
 

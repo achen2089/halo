@@ -15,9 +15,10 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import AsyncHookGradReducer, agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -137,6 +138,19 @@ class GradientSyncMixin:
             lambda: self._ep_config is not None and self._ep_config.runs_post_backward_sweep,
             sweep_deferred_experts,
         )
+        if (
+            self._ep_config is not None
+            and getattr(self._ep_config, "uses_backward_grad_hooks", False)
+            and getattr(self._ep_config, "has_grad_sync_peers", False)
+            and torch.cuda.is_available()
+            and env_flag("HALO_EP_HOOK_ASYNC", True)
+            and getattr(self._ep_config, "_async_hook_reducer", None) is None
+        ):
+            self._ep_config._async_hook_reducer = AsyncHookGradReducer(
+                divisor=self._ep_config.stage_world_size,
+                group=self._ep_config.dp_scope_group,
+                fp32=self._ep_config.fp32_grad_reduce,
+            )
         # The QLoRA sweep's per-step marker makes the clip's second call a no-op.
         register_grad_sync_step_hook(
             self,
@@ -175,13 +189,29 @@ class GradientSyncMixin:
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
         fp32 = ep_cfg.fp32_grad_reduce
 
+        reducer = getattr(ep_cfg, "_async_hook_reducer", None)
+        if reducer is not None:
+            reducer.flush()
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # For huge Full-SFT expert shards (>=100M elems/rank), fold 1/expert_divisor into AdamWBF16
+            # and grad_clipping to skip the full-HBM in-place divide while preserving exact scaling.
+            if expert_divisor > 1:
+                raw_opt = getattr(self, "optimizer", None)
+                opt = getattr(raw_opt, "optimizer", raw_opt)
+                exp_numel = getattr(self, "_halo_expert_numel", None)
+                if exp_numel is None:
+                    exp_numel = sum(p.numel() for p in expert_params)
+                    self._halo_expert_numel = exp_numel
+                if exp_numel >= 100_000_000 and hasattr(opt, "defer_expert_grad_scale"):
+                    opt.defer_expert_grad_scale(
+                        self._get_sharded_expert_param_ids(), 1.0 / float(expert_divisor)
+                    )
+                    self._halo_deferred_expert_divisor = expert_divisor
+                    return
+            self._halo_deferred_expert_divisor = None
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if expert_grads:
+                torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
             return
 
         if replica_group is not None:
@@ -215,10 +245,21 @@ class GradientSyncMixin:
         (``is_deferred_dp``: replica-group AVG)."""
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
+        model = self._top_level_model()
+        cache_key = (
+            id(model),
+            id(expert_ids),
+            id(ep_ids),
+            getattr(ep_cfg, "is_deferred_dp", False),
+            getattr(ep_cfg, "ep_group_size", 1),
+        )
+        cached = getattr(self, "_deferred_classify_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +276,9 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        result = (expert_params, world_params, replica_params)
+        self._deferred_classify_cache = (cache_key, result)
+        return result
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

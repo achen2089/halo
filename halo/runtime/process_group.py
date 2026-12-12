@@ -111,9 +111,19 @@ def init_distributed(backend: str = "nccl") -> bool:
                 "so a Python-level override here is too late.",
                 os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS"),
             )
+        if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ and "PYTORCH_ALLOC_CONF" not in os.environ:
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            if hasattr(torch._C, "_accelerator_setAllocatorSettings"):
+                torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
         kwargs["device_id"] = torch.device("cuda", local_rank)
+        if (
+            "NCCL_NVLS_ENABLE" not in os.environ
+            and world <= torch.cuda.device_count()
+            and torch.cuda.get_device_capability(local_rank) >= (9, 0)
+        ):
+            os.environ["NCCL_NVLS_ENABLE"] = "1"
 
     dist.init_process_group(**kwargs)
     _apply_default_pg_timeout(timeout)

@@ -33,11 +33,11 @@ def _gather_reduce_kernel(
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
-        valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
-        if HAS_WEIGHT:
-            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += vals
+        if src_row < n_src:
+            vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+            if HAS_WEIGHT:
+                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+            acc += vals
     tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
 
 
@@ -127,13 +127,48 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
     return padded_gather_reduce(src, inv_map, weight)
 
 
+@triton.jit(do_not_specialize=["n_sorted"])
+def _gather_permute_kernel(
+    src_ptr,
+    idx_ptr,
+    out_ptr,
+    n_sorted,
+    hidden,
+    src_stride,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    src_row = tl.load(idx_ptr + row).to(tl.int64)
+    vals = tl.load(src_ptr + src_row * src_stride + cols, mask=col_mask)
+    tl.store(out_ptr + row * hidden + cols, vals, mask=col_mask)
+
+
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        return tokens.index_select(0, sorted_token_idx)
+        n_sorted = sorted_token_idx.shape[0]
+        if not tokens.is_cuda or n_sorted == 0:
+            return tokens.index_select(0, sorted_token_idx)
+        if tokens.stride(-1) != 1:
+            tokens = tokens.contiguous()
+        hidden = tokens.shape[-1]
+        out = torch.empty((n_sorted, hidden), device=tokens.device, dtype=tokens.dtype)
+        _gather_permute_kernel[(n_sorted, triton.cdiv(hidden, _BLOCK_H))](
+            tokens,
+            sorted_token_idx.contiguous(),
+            out,
+            n_sorted,
+            hidden,
+            tokens.stride(0),
+            _BLOCK_H,
+            num_warps=4,
+        )
+        return out
 
     @staticmethod
     def backward(ctx, grad_sorted):
@@ -231,3 +266,19 @@ def _warm_index_select(width: int, device: torch.device, dtype: torch.dtype) -> 
         rows = torch.zeros((1, width), device=device, dtype=value_dtype)
         for count in (1, _SMALL_INDEX_ROWS + 1):
             rows.index_select(0, torch.zeros(count, dtype=torch.long, device=device))
+
+class MoEWeightedUnpermuteElided(torch.autograd.Function):
+    """Like :class:`MoEWeightedUnpermute`, eliding the dead forward gather during EP checkpoint recomputation."""
+
+    @staticmethod
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+        expert_out, weights = expert_out.contiguous(), weights.contiguous()
+        ctx.weight_grad = weights.requires_grad
+        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
+        return torch.zeros((1,), device=expert_out.device, dtype=expert_out.dtype).expand(
+            inv_map.shape[0], expert_out.shape[-1]
+        )
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        return MoEWeightedUnpermute.backward(ctx, grad_out)

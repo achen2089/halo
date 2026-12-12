@@ -172,6 +172,25 @@ class EPRoutingMixin:
             scores = scores + bias
         return scores
 
+    def _combined_selection_bias(self, scores: torch.Tensor) -> torch.Tensor | None:
+        """Combined 1-D selection-only bias (native correction slot plus transient balancing bias), or None."""
+        target = self._native_balancing_target()
+        if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+            raise AttributeError(
+                f"{type(self).__name__} declares the balancing slot "
+                f"'{self._native_balancing_attr}' as the bias its own selection applies, but this "
+                f"instance carries no such tensor — the family renamed it upstream. Routing on would "
+                f"silently drop the pretrained correction bias. Fix the declaration, or override "
+                f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
+            )
+        native = getattr(*target) if target is not None else None
+        transient = self._transient_balancing_bias(scores)
+        if native is None:
+            return transient
+        if transient is None:
+            return native
+        return native + transient
+
     def _apply_routing_replay(self, topk_indices: torch.Tensor) -> torch.Tensor:
         """``topk_indices`` with the armed routing-replay mask's rows swapped in (-1 keeps a token's natural
         pick), counting the flip rate outside the GC recompute. Callers gather gate weights afterwards."""

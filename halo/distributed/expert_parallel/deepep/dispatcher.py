@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.kernels.fused_lora import recompute_elision_enabled
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -95,8 +96,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
         x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = dispatcher.backend.combine_forward(x, None, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -239,9 +239,29 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            cached = slot.get("combined")
+            if cached is None:
+                cached = torch.zeros((1,), device=x.device, dtype=slot["combined_dtype"]).expand(
+                    *slot["combined_shape"]
+                )
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        fc2 = getattr(owner, "fc2_latent_proj", None)
+        fc2_frozen = recompute_elision_enabled() and (
+            fc2 is None
+            or isinstance(fc2, nn.Identity)
+            or (
+                type(fc2) is nn.Linear
+                and not fc2.weight.requires_grad
+                and (fc2.bias is None or not fc2.bias.requires_grad)
+            )
+        )
+        if fc2_frozen:
+            slot["combined"] = None
+            slot["combined_shape"] = tuple(combined.shape)
+            slot["combined_dtype"] = combined.dtype
+        else:
+            slot["combined"] = combined.detach()
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

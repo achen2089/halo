@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.fused_lce import fast_fused_linear_ce_loss, fast_lce_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -144,6 +145,28 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    lm_w = model.lm_head.weight
+    if (
+        fast_lce_enabled()
+        and fused_hidden_states.is_cuda
+        and lm_w.is_cuda
+        and type(lm_w.data) is torch.Tensor
+        and not kwargs.get("use_token_scaling", False)
+        and not kwargs.get("lse_square_scale", 0.0)
+        and not kwargs.get("label_smoothing", 0.0)
+        and kwargs.get("reduction", "mean") == "mean"
+        and kwargs.get("ce_weight") is None
+        and kwargs.get("softcap") is None
+        and kwargs.get("final_logit_softcapping") is None
+    ):
+        return fast_fused_linear_ce_loss(
+            fused_hidden_states,
+            lm_w,
+            labels=labels,
+            shift_labels=shift_labels,
+            ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+        )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,

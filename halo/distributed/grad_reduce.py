@@ -179,3 +179,43 @@ def reduce_grads_bucketed(
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
+
+# Flush threshold for async overlapped EP replicated-param hooks during backward (64 MiB bf16).
+_EP_HOOK_BUCKET_BYTES = env_positive_int("HALO_EP_HOOK_BUCKET_MB", 64) * 1024 * 1024
+_EP_HOOK_MAX_INFLIGHT = 4
+
+
+class AsyncHookGradReducer:
+    """Buckets replicated-param grads during backward into overlapped async ``all_reduce`` collectives."""
+
+    def __init__(self, *, divisor: int, group: dist.ProcessGroup | None, fp32: bool):
+        self.divisor = divisor
+        self.group = group
+        self.fp32 = fp32
+        self._pending: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
+        self._pending_bytes: dict[torch.dtype, int] = defaultdict(int)
+        self._inflight: list[_PendingChunk] = []
+
+    def enqueue(self, grad: torch.Tensor) -> None:
+        dtype = grad.dtype
+        self._pending[dtype].append(grad)
+        self._pending_bytes[dtype] += grad.numel() * grad.element_size()
+        if self._pending_bytes[dtype] >= _EP_HOOK_BUCKET_BYTES:
+            self._launch_dtype(dtype)
+
+    def _launch_dtype(self, dtype: torch.dtype) -> None:
+        bucket = self._pending.pop(dtype, None)
+        self._pending_bytes.pop(dtype, None)
+        if not bucket:
+            return
+        self._inflight.append(
+            _launch_flat_chunk(bucket, op=dist.ReduceOp.SUM, group=self.group, fp32=self.fp32)
+        )
+        while len(self._inflight) >= _EP_HOOK_MAX_INFLIGHT:
+            _finish_flat_chunk(self._inflight.pop(0), divisor=self.divisor)
+
+    def flush(self) -> None:
+        for dtype in sorted(self._pending, key=str):
+            self._launch_dtype(dtype)
+        while self._inflight:
+            _finish_flat_chunk(self._inflight.pop(0), divisor=self.divisor)

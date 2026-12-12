@@ -8,6 +8,17 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.fused_lora import recompute_elision_enabled
+from halo.kernels.moe_router import (
+    fused_moe_router_enabled,
+    fused_sigmoid_topk_route,
+    fused_sigmoid_topk_route_with_raw,
+    replay_sigmoid_topk_route,
+    supports_fp32_out_linear,
+    supports_fused_sigmoid_topk,
+    warm_sigmoid_topk_router,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -28,6 +39,32 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
         )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        scope = active_recompute_scope()
+        cached_route = None
+        if (
+            scope is not None
+            and scope.is_recompute
+            and recompute_elision_enabled()
+            and getattr(self, "n_group", 0) == 1
+            and fused_moe_router_enabled()
+            and hasattr(self, "gate")
+            and hasattr(self.gate, "weight")
+            and supports_fp32_out_linear(flat, self.gate.weight)
+        ):
+            cached_route = scope.slot(self, "router_replay").get("triple")
+        if cached_route is not None:
+            return replay_sigmoid_topk_route(
+                flat,
+                self.gate.weight,
+                cached_route[0],
+                cached_route[1],
+                cached_route[2],
+                num_experts=self.num_experts,
+                top_k=self.top_k,
+                norm_topk_prob=self.norm_topk_prob,
+                routed_scaling_factor=self.routed_scaling_factor,
+                norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+            )
         return self.route_tokens_to_experts(self._router_logits(flat).float())
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
@@ -110,8 +147,55 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
 
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        was_warmed = self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if (
+            not was_warmed
+            and self._expert_kernels_warmed
+            and self.n_group == 1
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and fused_moe_router_enabled()
+        ):
+            with (
+                torch.inference_mode(False),
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            ):
+                warm_sigmoid_topk_router(
+                    self.num_experts, self.top_k, device, norm_topk_prob=self.norm_topk_prob
+                )
+
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""
+        if (
+            self.n_group == 1
+            and getattr(self, "_forced_topk_indices", None) is None
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and fused_moe_router_enabled()
+        ):
+            bias = self._combined_selection_bias(router_logits)
+            if supports_fused_sigmoid_topk(router_logits, self.top_k, bias):
+                scope = active_recompute_scope()
+                if scope is not None and not scope.is_recompute and recompute_elision_enabled():
+                    out_idx, out_w, out_raw = fused_sigmoid_topk_route_with_raw(
+                        router_logits,
+                        bias,
+                        top_k=self.top_k,
+                        norm_topk_prob=self.norm_topk_prob,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                        norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                    )
+                    scope.slot(self, 'router_replay')['triple'] = (out_idx.detach(), out_raw.detach(), out_w.detach())
+                    return out_idx, out_w
+                return fused_sigmoid_topk_route(
+                    router_logits,
+                    bias,
+                    top_k=self.top_k,
+                    norm_topk_prob=self.norm_topk_prob,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                )
         scores = self._routing_scores(router_logits)
         return self._group_limited_topk(self._selection_scores(scores), scores)
 

@@ -95,6 +95,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_unrealized_expert_lora,
     reject_unsaved_grown_vocabulary,
 )
+from halo.trainers.parallelism.adaptive_gc import AdaptiveCheckpointingController
 from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointing_args, resolve_use_reentrant
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
@@ -625,7 +626,12 @@ class DistributedTrainerMixin(
             return loss
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
-        self._set_window_end(self.accelerator.sync_gradients)
+        is_window_end = self.accelerator.sync_gradients
+        self._set_window_end(is_window_end)
+        if not hasattr(self, "_adaptive_gc_ctrl"):
+            self._adaptive_gc_ctrl = AdaptiveCheckpointingController.maybe_create(self)
+        if self._adaptive_gc_ctrl is not None:
+            self._adaptive_gc_ctrl.before_microbatch(inputs, is_window_end=is_window_end)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
@@ -638,7 +644,9 @@ class DistributedTrainerMixin(
             )
             raise
         self._finish_fsdp2_backward(model)
-        if self.accelerator.sync_gradients:
+        if self._adaptive_gc_ctrl is not None:
+            self._adaptive_gc_ctrl.after_microbatch(is_window_end=is_window_end)
+        if is_window_end:
             free_retired_ep_buffers()
         return loss
 

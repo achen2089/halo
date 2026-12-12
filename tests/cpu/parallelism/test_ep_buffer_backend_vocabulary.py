@@ -9,9 +9,9 @@ import pytest
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 
-# "auto" is the elastic default.
+# "auto" selects intranode V1 CUDA-IPC when valid, elastic otherwise.
 _SELECTED = {
-    "auto": backends_mod._ElasticBackend,
+    "auto": backends_mod._LegacyBackend,
     "elastic": backends_mod._ElasticBackend,
     "legacy": backends_mod._LegacyBackend,
 }

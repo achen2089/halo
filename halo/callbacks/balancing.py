@@ -386,7 +386,12 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        cached = getattr(self, "_cached_routers", None)
+        if cached is not None and cached[0] == id(model):
+            routers = cached[1]
+        else:
+            routers = list(iter_balancing_routers(model))
+            self._cached_routers = (id(model), routers)
         if not routers:
             return
 
@@ -419,13 +424,14 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
         # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
-            if self.exclude_last_slot:
+        if not self.exclude_last_slot:
+            torch._foreach_add_([r.balancing_biases for r in routers], list(update.unbind(0)))
+            torch._foreach_zero_([r.expert_load_counter for r in routers])
+        else:
+            for router, upd in zip(routers, update, strict=True):
                 router.balancing_biases[:-1].add_(upd)
                 router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+                router.expert_load_counter.zero_()
 
         if self._first_log:
             if is_global_main_process():

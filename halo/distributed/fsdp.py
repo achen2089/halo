@@ -1,9 +1,11 @@
 """FSDP2 (``fully_shard``) data-parallel gradient sync for every torchrun mode, plus sharding-state helpers. A
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
+import ctypes
 import functools
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
@@ -24,7 +26,8 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.models.introspection.loops import module_calls
+from halo.env import env_flag, env_int
+from halo.models.introspection.loops import is_looped, module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
     DECODER_LAYER_LIST_ATTRS,
@@ -45,6 +48,576 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+
+# Average activation bytes per token per decoder layer (~26 * hidden_size with zero-save norm + LoRAFusion).
+_ACT_BYTES_PER_TOKEN_HIDDEN = 26
+# Per-layer unignored parameter threshold below which coarser ZeRO-2 shard groups cut NCCL collective overhead.
+_SMALL_LAYER_UNIT_BYTES = 256 * 1024 * 1024
+_DEFAULT_SMALL_LAYERS_PER_UNIT = 16
+_FROZEN_MM_TOWER_ATTRS = (
+    "vision_tower",
+    "visual",
+    "vision_model",
+    "audio_tower",
+    "multi_modal_projector",
+    "mm_projector",
+)
+
+
+def fsdp_pin_frozen_enabled() -> bool:
+    """Whether memory-aware FSDP2 frozen-weight pinning is enabled."""
+    return env_flag("HALO_FSDP_PIN_FROZEN", True)
+
+
+def resolve_auto_layers_per_unit(
+    *,
+    reshard_after_forward: bool,
+    avg_unignored_layer_bytes: int,
+    num_layers: int,
+) -> int | None:
+    """Choose a coarser ``layers_per_unit`` under ZeRO-2 when per-layer FSDP2 weights are small (EP or pinned LoRA)."""
+    override = env_int("HALO_FSDP_LAYERS_PER_UNIT", 0)
+    if override is not None and override > 0:
+        return 1 if reshard_after_forward else override
+    if reshard_after_forward or num_layers < 4:
+        return None
+    if avg_unignored_layer_bytes <= _SMALL_LAYER_UNIT_BYTES:
+        return min(_DEFAULT_SMALL_LAYERS_PER_UNIT, num_layers)
+    return None
+
+
+@dataclass(frozen=True)
+class FrozenPinPlan:
+    """Decision of how many decoder layers and whether non-layer frozen weights stay pinned outside FSDP2."""
+
+    pin_layers: int
+    pin_nonlayers: bool
+    reshard_after_forward: bool
+
+
+def choose_frozen_pin_plan(
+    *,
+    total_device_bytes: int,
+    dp_size: int,
+    layer_frozen_bytes: list[int],
+    nonlayer_frozen_bytes: int,
+    hidden_size: int,
+    tokens_per_rank: int,
+) -> FrozenPinPlan:
+    """Partition a large frozen backbone (>40% of GPU memory) into a pinned prefix and a ZeRO-3 sharded suffix."""
+    num_layers = len(layer_frozen_bytes)
+    total_frozen = nonlayer_frozen_bytes + sum(layer_frozen_bytes)
+    if dp_size < 2 or num_layers == 0 or total_device_bytes <= 0 or total_frozen <= int(0.40 * total_device_bytes):
+        return FrozenPinPlan(pin_layers=0, pin_nonlayers=False, reshard_after_forward=False)
+
+    if not fsdp_pin_frozen_enabled() or tokens_per_rank <= 0 or hidden_size <= 0:
+        return FrozenPinPlan(pin_layers=0, pin_nonlayers=False, reshard_after_forward=True)
+
+    est_full_act = _ACT_BYTES_PER_TOKEN_HIDDEN * hidden_size * tokens_per_rank * num_layers
+    all_pin_overhead = int(2.8 * (1024**3))
+
+    if total_frozen + est_full_act + all_pin_overhead <= int(0.92 * total_device_bytes):
+        return FrozenPinPlan(pin_layers=num_layers, pin_nonlayers=True, reshard_after_forward=False)
+
+    if est_full_act >= int(1.80 * total_device_bytes):
+        return FrozenPinPlan(pin_layers=0, pin_nonlayers=False, reshard_after_forward=True)
+
+    # Pinning nonlayers (embeddings + LM head) avoids FSDP2 root double-buffering and exposed start/end stalls while
+    # preserving activation headroom through 16k tokens.
+    net_factor = 1.0 - (1.0 / dp_size)
+    sharded_base = total_frozen // dp_size
+    zero3_work = sharded_base + int(4.8 * (1024**3))
+    usable_pool = max(0, int(0.930 * total_device_bytes) - zero3_work)
+
+    pin_nonlayers = nonlayer_frozen_bytes > 0
+    nl_net = int(nonlayer_frozen_bytes * net_factor) if pin_nonlayers else 0
+
+    # Reserve 100% of estimated full uncheckpointed activations before pinning prefix decoder layers, since
+    # avoiding recomputation (2x FLOPs) strictly beats pinning layers when streaming/prefetch hides AllGather.
+    layer_pin_budget = max(0, usable_pool - est_full_act - nl_net)
+    pin_layers = 0
+    for layer_b in layer_frozen_bytes:
+        layer_net = int(layer_b * net_factor)
+        if layer_net <= layer_pin_budget:
+            layer_pin_budget -= layer_net
+            pin_layers += 1
+        else:
+            break
+
+    all_pinned = pin_nonlayers and pin_layers == num_layers
+    return FrozenPinPlan(
+        pin_layers=pin_layers,
+        pin_nonlayers=pin_nonlayers,
+        reshard_after_forward=not all_pinned,
+    )
+
+
+def _frozen_multimodal_towers(model: nn.Module) -> list[nn.Module]:
+    """Return 100%-frozen multimodal tower submodules (vision/audio/projector) for isolated FSDP2 sharding."""
+    if not env_flag("HALO_FSDP_ISOLATE_FROZEN_TOWERS", True):
+        return []
+    base = base_transformers_model(model)
+    roots = [base]
+    inner = getattr(base, "model", None)
+    if isinstance(inner, nn.Module) and inner is not base:
+        roots.append(inner)
+    seen: set[int] = set()
+    towers: list[nn.Module] = []
+    for root in roots:
+        for attr in _FROZEN_MM_TOWER_ATTRS:
+            sub = getattr(root, attr, None)
+            if not isinstance(sub, nn.Module) or id(sub) in seen:
+                continue
+            params = list(sub.parameters())
+            if params and all((not p.requires_grad) and p.is_cuda for p in params):
+                seen.add(id(sub))
+                towers.append(sub)
+    return towers
+
+
+def _model_hidden_size(model: nn.Module) -> int:
+    cfg = getattr(base_transformers_model(model), "config", getattr(model, "config", None))
+    text_cfg = getattr(cfg, "text_config", cfg)
+    return int(getattr(text_cfg, "hidden_size", 0) or 0)
+
+
+@dataclass(frozen=True)
+class _LayerSliceSpec:
+    qkvg_shape: tuple[int, int]
+    qkvg_dims: tuple[int, int, int, int]
+    o_shape: tuple[int, int]
+    gu_shape: tuple[int, int]
+    dn_shape: tuple[int, int]
+    offs: tuple[int, int, int, int, int]
+    padded_numel: int
+
+
+class _PinnedLayerWeightHandle:
+    """Zero-overhead handle for a GPU-resident pinned layer with packed ``W_qkvg`` and ``W_gu``."""
+
+    def __init__(
+        self,
+        w_qkvg: torch.Tensor,
+        w_o: torch.Tensor,
+        w_gu: torch.Tensor,
+        w_dn: torch.Tensor,
+        qkvg_dims: tuple[int, int, int, int],
+    ):
+        self.w_qkvg = w_qkvg
+        self.w_o = w_o
+        self.w_gu = w_gu
+        self.w_dn = w_dn
+        self.qkvg_dims = qkvg_dims
+        self.dtype = w_qkvg.dtype
+
+    def get_qkvg_fwd(self) -> torch.Tensor:
+        pf = getattr(self, "_prefetch_next", None)
+        if pf is not None:
+            pf()
+        return self.w_qkvg
+
+    def get_o_fwd(self) -> torch.Tensor:
+        return self.w_o
+
+    def get_mlp_fwd(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.w_gu, self.w_dn
+
+    def release_fwd(self) -> None:
+        pass
+
+    def get_mlp_bwd(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.w_gu, self.w_dn
+
+    def get_o_bwd(self) -> torch.Tensor:
+        return self.w_o
+
+    def get_qkvg_bwd(self) -> torch.Tensor:
+        return self.w_qkvg
+
+    def release_bwd(self) -> None:
+        pass
+
+
+class FrozenLayerWeightStreamer:
+    """Manages 2 static GPU ring buffers + 1 dedicated NCCL stream for zero-copy streaming of unpinned frozen layers."""
+
+    def __init__(
+        self,
+        *,
+        dp_group: dist.ProcessGroup,
+        dp_size: int,
+        dp_rank: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        pin_count: int,
+        total_layers: int,
+        max_padded_numel: int,
+        shards: dict[int, torch.Tensor],
+    ):
+        self.dp_group = dp_group
+        self.dp_size = dp_size
+        self.dp_rank = dp_rank
+        self.device = device
+        self.dtype = dtype
+        self.pin_count = pin_count
+        self.total_layers = total_layers
+        self.shards = shards
+        self.comm_stream = torch.cuda.Stream(device=device, priority=-1)
+        self.ring_bufs = [
+            torch.empty((max_padded_numel,), device=device, dtype=dtype),
+            torch.empty((max_padded_numel,), device=device, dtype=dtype),
+        ]
+        self.slot_owner: list[int] = [-1, -1]
+        self.ready_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        self.done_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        self._ready_pending = [False, False]
+        self._direction: int = 1
+        self._bwd_remaining: int = 0
+        self._n_streamed: int = total_layers - pin_count
+        self._dma_enabled = False
+        self._sym_slab = None
+        self._sym_hdl = None
+        self._sym_peer_bufs = None
+        if (
+            env_flag("HALO_FROZEN_STREAMER_DMA", True)
+            and shards
+            and dp_size > 1
+            and dp_size <= torch.cuda.device_count()
+        ):
+            try:
+                import torch.distributed._symmetric_memory as symm_mem  # noqa: PLC0415
+
+                cudart = ctypes.CDLL("libcudart.so")
+                cudart.cudaMemcpyAsync.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                ]
+                cudart.cudaMemcpyAsync.restype = ctypes.c_int
+                ordered = sorted(shards.keys())
+                total_el = sum(shards[i].numel() for i in ordered)
+                elem_sz = shards[ordered[0]].element_size()
+                symm_mem.enable_symm_mem_for_group(dp_group.group_name)
+                slab = symm_mem.empty(total_el, dtype=dtype, device=device)
+                # Keep slab alive before replacing shard views so NCCL fallback remains valid if rendezvous fails.
+                self._sym_slab = slab
+                dma_slices: dict[int, tuple[int, int]] = {}
+                off = 0
+                for idx in ordered:
+                    sh = shards[idx]
+                    nel = sh.numel()
+                    slab[off : off + nel].copy_(sh)
+                    dma_slices[idx] = (off * elem_sz, nel * elem_sz)
+                    shards[idx] = slab[off : off + nel]
+                    del sh
+                    off += nel
+                torch.cuda.synchronize(device)
+                dist.barrier(group=dp_group)
+                hdl = symm_mem.rendezvous(slab, dp_group)
+                hdl.barrier(channel=0)
+                peer_bufs = [hdl.get_buffer(r, (total_el,), dtype) for r in range(dp_size)]
+                self._sym_hdl = hdl
+                self._sym_peer_bufs = peer_bufs
+                self._peer_ptrs = [b.data_ptr() for b in peer_bufs]
+                self._ring_ptrs = [b.data_ptr() for b in self.ring_bufs]
+                self._dma_slices = dma_slices
+                self._ring_order = [(dp_rank + step) % dp_size for step in range(dp_size)]
+                self._cudart_memcpy = cudart.cudaMemcpyAsync
+                self._dma_enabled = True
+                if is_global_main_process():
+                    logger.info(
+                        f"  FrozenLayerWeightStreamer: Copy-Engine NVLink DMA active "
+                        f"({len(ordered)} layers, {total_el * elem_sz / 2**30:.2f} GiB symm_mem slab, 0 SMs, 0 barriers)"
+                    )
+            except Exception as exc:
+                if is_global_main_process():
+                    logger.warning(f"  FrozenLayerWeightStreamer DMA fallback to NCCL: {exc}")
+
+    def _launch_gather(self, layer_idx: int) -> None:
+        slot = layer_idx & 1
+        if self.slot_owner[slot] == layer_idx:
+            return
+        if self._dma_enabled:
+            with torch.cuda.stream(self.comm_stream):
+                self.comm_stream.wait_event(self.done_ev[slot])
+                s_ptr = self.comm_stream.cuda_stream
+                dst_base = self._ring_ptrs[slot]
+                byte_off, shard_bytes = self._dma_slices[layer_idx]
+                peer_ptrs = self._peer_ptrs
+                memcpy = self._cudart_memcpy
+                for src_r in self._ring_order:
+                    rc = memcpy(dst_base + src_r * shard_bytes, peer_ptrs[src_r] + byte_off, shard_bytes, 3, s_ptr)
+                    if rc != 0:
+                        raise RuntimeError(f"FrozenLayerWeightStreamer cudaMemcpyAsync failed rc={rc}")
+                self.ready_ev[slot].record(self.comm_stream)
+        else:
+            shard = self.shards[layer_idx]
+            dst = self.ring_bufs[slot][: shard.numel() * self.dp_size]
+            with torch.cuda.stream(self.comm_stream):
+                self.comm_stream.wait_event(self.done_ev[slot])
+                dist.all_gather_into_tensor(dst, shard, group=self.dp_group)
+                self.ready_ev[slot].record(self.comm_stream)
+        self.slot_owner[slot] = layer_idx
+        self._ready_pending[slot] = True
+
+    def _wait_ready(self, layer_idx: int) -> torch.Tensor:
+        slot = layer_idx & 1
+        if self._ready_pending[slot]:
+            torch.cuda.current_stream(self.device).wait_event(self.ready_ev[slot])
+            self._ready_pending[slot] = False
+        return self.ring_bufs[slot]
+
+    def acquire_fwd(self, layer_idx: int) -> torch.Tensor:
+        if layer_idx == self.pin_count and self._bwd_remaining == self._n_streamed and self._n_streamed > 1:
+            self._direction = 1
+            self._bwd_remaining = 0
+        self._launch_gather(layer_idx)
+        if self._direction < 0:
+            nxt = layer_idx - 1
+            if nxt >= self.pin_count:
+                self._launch_gather(nxt)
+        else:
+            nxt = layer_idx + 1
+            if nxt < self.total_layers:
+                self._launch_gather(nxt)
+        return self._wait_ready(layer_idx)
+
+    def current_buf(self, layer_idx: int) -> torch.Tensor:
+        slot = layer_idx & 1
+        if self.slot_owner[slot] != layer_idx:
+            raise RuntimeError(f"Streamer slot {slot} holds {self.slot_owner[slot]}, expected {layer_idx}")
+        return self.ring_bufs[slot]
+
+    def release_fwd(self, layer_idx: int) -> None:
+        if self._direction < 0:
+            return
+        slot = layer_idx & 1
+        self.done_ev[slot].record(torch.cuda.current_stream(self.device))
+        if layer_idx == self.total_layers - 1:
+            self._direction = -1
+            self._bwd_remaining = self._n_streamed
+
+    def acquire_bwd(self, layer_idx: int) -> torch.Tensor:
+        self._direction = -1
+        self._launch_gather(layer_idx)
+        nxt = layer_idx - 1
+        if nxt >= self.pin_count:
+            self._launch_gather(nxt)
+        return self._wait_ready(layer_idx)
+
+    def release_bwd(self, layer_idx: int) -> None:
+        slot = layer_idx & 1
+        self.done_ev[slot].record(torch.cuda.current_stream(self.device))
+        self._bwd_remaining = max(0, self._bwd_remaining - 1)
+        if self._bwd_remaining == 0:
+            self._direction = 1
+
+
+class _StreamedLayerWeightHandle:
+    """Zero-copy double-buffered streaming handle for an unpinned layer backed by ``FrozenLayerWeightStreamer``."""
+
+    def __init__(self, streamer: FrozenLayerWeightStreamer, layer_idx: int, spec: _LayerSliceSpec, dtype: torch.dtype):
+        self._streamer = streamer
+        self._idx = layer_idx
+        self._spec = spec
+        self.qkvg_dims = spec.qkvg_dims
+        self.dtype = dtype
+
+    def _views(self, buf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s = self._spec
+        o0, o1, o2, o3, o4 = s.offs
+        return (
+            buf[o0:o1].view(s.qkvg_shape),
+            buf[o1:o2].view(s.o_shape),
+            buf[o2:o3].view(s.gu_shape),
+            buf[o3:o4].view(s.dn_shape),
+        )
+
+    def get_qkvg_fwd(self) -> torch.Tensor:
+        return self._views(self._streamer.acquire_fwd(self._idx))[0]
+
+    def get_o_fwd(self) -> torch.Tensor:
+        return self._views(self._streamer.current_buf(self._idx))[1]
+
+    def get_mlp_fwd(self) -> tuple[torch.Tensor, torch.Tensor]:
+        _, _, w_gu, w_dn = self._views(self._streamer.current_buf(self._idx))
+        return w_gu, w_dn
+
+    def release_fwd(self) -> None:
+        self._streamer.release_fwd(self._idx)
+
+    def get_mlp_bwd(self) -> tuple[torch.Tensor, torch.Tensor]:
+        _, _, w_gu, w_dn = self._views(self._streamer.acquire_bwd(self._idx))
+        return w_gu, w_dn
+
+    def get_o_bwd(self) -> torch.Tensor:
+        return self._views(self._streamer.current_buf(self._idx))[1]
+
+    def get_qkvg_bwd(self) -> torch.Tensor:
+        return self._views(self._streamer.current_buf(self._idx))[0]
+
+    def release_bwd(self) -> None:
+        self._streamer.release_bwd(self._idx)
+
+
+def _extract_frozen_base_linear(mod: nn.Module | None) -> nn.Linear | None:
+    base = getattr(mod, "base_layer", None)
+    if (
+        type(base) is nn.Linear
+        and base.bias is None
+        and not base.weight.requires_grad
+        and base.weight.is_cuda
+        and type(base.weight.data) is torch.Tensor
+    ):
+        return base
+    return None
+
+
+def install_frozen_layer_streamer(
+    trunk_layers: list[nn.Module],
+    *,
+    pin_count: int,
+    dp_group: dist.ProcessGroup,
+    dp_size: int,
+    dp_rank: int,
+) -> tuple[FrozenLayerWeightStreamer | None, list[nn.Parameter]]:
+    """Pack frozen base weights of compatible gated-attn LoRA decoder layers into pinned or double-buffered handles."""
+    if not trunk_layers:
+        return None, []
+    layer_bases: list[tuple[nn.Linear, ...]] = []
+    dtype: torch.dtype | None = None
+    device: torch.device | None = None
+    for layer in trunk_layers:
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        if attn is None or mlp is None:
+            return None, []
+        mods = (
+            getattr(attn, "q_proj", None),
+            getattr(attn, "k_proj", None),
+            getattr(attn, "v_proj", None),
+            getattr(attn, "gate_proj", None),
+            getattr(attn, "o_proj", None),
+            getattr(mlp, "gate_proj", None),
+            getattr(mlp, "up_proj", None),
+            getattr(mlp, "down_proj", None),
+        )
+        bases = tuple(_extract_frozen_base_linear(m) for m in mods)
+        if any(b is None for b in bases):
+            return None, []
+        valid_bases = tuple(b for b in bases if b is not None)
+        d0 = valid_bases[0].weight.dtype
+        dev0 = valid_bases[0].weight.device
+        if d0 not in (torch.bfloat16, torch.float16) or any(
+            b.weight.dtype != d0 or b.weight.device != dev0 for b in valid_bases
+        ):
+            return None, []
+        if dtype is None:
+            dtype, device = d0, dev0
+        elif d0 != dtype or dev0 != device:
+            return None, []
+        layer_bases.append(valid_bases)
+
+    if dtype is None or device is None:
+        return None, []
+    ignored_params: list[nn.Parameter] = []
+    shards: dict[int, torch.Tensor] = {}
+    specs: dict[int, _LayerSliceSpec] = {}
+    max_padded = 0
+
+    for idx, (layer, bases) in enumerate(zip(trunk_layers, layer_bases, strict=True)):
+        bq, bk, bv, bg, bo, bmg, bmu, bmd = bases
+        wq, wk, wv, wg, wo, wmg, wmu, wmd = (b.weight.data for b in bases)
+        qkvg_dims = (wq.shape[0], wk.shape[0], wv.shape[0], wg.shape[0])
+        h_in = wq.shape[1]
+        for b in bases:
+            ignored_params.append(b.weight)
+
+        if idx < pin_count:
+            w_qkvg = torch.cat((wq, wk, wv, wg), dim=0).contiguous()
+            o1 = qkvg_dims[0] + qkvg_dims[1]
+            o2 = o1 + qkvg_dims[2]
+            bq.weight.data = w_qkvg[: qkvg_dims[0]]
+            bk.weight.data = w_qkvg[qkvg_dims[0] : o1]
+            bv.weight.data = w_qkvg[o1:o2]
+            bg.weight.data = w_qkvg[o2:]
+
+            w_gu = torch.cat((wmg, wmu), dim=0).contiguous()
+            inter = wmg.shape[0]
+            bmg.weight.data = w_gu[:inter]
+            bmu.weight.data = w_gu[inter:]
+            w_o = wo.contiguous()
+            bo.weight.data = w_o
+            w_dn = wmd.contiguous()
+            bmd.weight.data = w_dn
+            del wq, wk, wv, wg, wo, wmg, wmu, wmd
+
+            handle = _PinnedLayerWeightHandle(w_qkvg, w_o, w_gu, w_dn, qkvg_dims)
+            layer._halo_weight_handle = handle
+            layer.self_attn._halo_weight_handle = handle
+        else:
+            n_qkvg = sum(qkvg_dims) * h_in
+            n_o = wo.numel()
+            n_gu = (wmg.shape[0] + wmu.shape[0]) * wmg.shape[1]
+            n_dn = wmd.numel()
+            o_shape = (wo.shape[0], wo.shape[1])
+            gu_shape = (wmg.shape[0] + wmu.shape[0], wmg.shape[1])
+            dn_shape = (wmd.shape[0], wmd.shape[1])
+            total_el = n_qkvg + n_o + n_gu + n_dn
+            padded = ((total_el + dp_size - 1) // dp_size) * dp_size
+            chunk = padded // dp_size
+            flat = torch.empty((padded,), device=device, dtype=dtype)
+            pos = 0
+            for t in (wq, wk, wv, wg, wo, wmg, wmu, wmd):
+                nel = t.numel()
+                flat[pos : pos + nel].copy_(t.reshape(-1))
+                pos += nel
+            if pos < padded:
+                flat[pos:].zero_()
+            local_shard = flat[dp_rank * chunk : (dp_rank + 1) * chunk].clone()
+            del flat, wq, wk, wv, wg, wo, wmg, wmu, wmd
+            shards[idx] = local_shard
+            empty_stub = torch.empty((0,), device=device, dtype=dtype)
+            for b in bases:
+                b.weight.data = empty_stub
+            spec = _LayerSliceSpec(
+                qkvg_shape=(sum(qkvg_dims), h_in),
+                qkvg_dims=qkvg_dims,
+                o_shape=o_shape,
+                gu_shape=gu_shape,
+                dn_shape=dn_shape,
+                offs=(0, n_qkvg, n_qkvg + n_o, n_qkvg + n_o + n_gu, total_el),
+                padded_numel=padded,
+            )
+            specs[idx] = spec
+            max_padded = max(max_padded, padded)
+
+    streamer: FrozenLayerWeightStreamer | None = None
+    if shards:
+        streamer = FrozenLayerWeightStreamer(
+            dp_group=dp_group,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            device=device,
+            dtype=dtype,
+            pin_count=pin_count,
+            total_layers=len(trunk_layers),
+            max_padded_numel=max_padded,
+            shards=shards,
+        )
+        if 0 < pin_count < len(trunk_layers):
+            prev_h = getattr(trunk_layers[pin_count - 1], "_halo_weight_handle", None)
+            if prev_h is not None:
+                prev_h._prefetch_next = lambda _s=streamer, _i=pin_count: _s._launch_gather(_i)
+        for idx, spec in specs.items():
+            handle = _StreamedLayerWeightHandle(streamer, idx, spec, dtype)
+            trunk_layers[idx]._halo_weight_handle = handle
+            trunk_layers[idx].self_attn._halo_weight_handle = handle
+
+    torch.cuda.empty_cache()
+    return streamer, ignored_params
 
 
 class IdentityParamSet:
@@ -331,6 +904,8 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    pinned_layer_count: int = 0,
+    pin_nonlayers: bool = False,
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
@@ -352,13 +927,13 @@ def apply_fsdp2_per_layer(
             p for module in modules for p in module.parameters() if p in ignored_params or p in reserved
         )
 
-    def _shard(*modules: nn.Module, reserved: "IdentityParamSet") -> None:
+    def _shard(*modules: nn.Module, reserved: "IdentityParamSet", reshard: bool | None = None) -> None:
         scoped = _left_out(modules, reserved)
         fully_shard(
             modules[0] if len(modules) == 1 else list(modules),
             mesh=dp_mesh,
             mp_policy=mp_policy,
-            reshard_after_forward=reshard_after_forward,
+            reshard_after_forward=reshard_after_forward if reshard is None else reshard,
             **({"ignored_params": scoped} if scoped else {}),
         )
 
@@ -376,23 +951,57 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        use_mixed = (
+            reshard_after_forward
+            and 0 < pinned_layer_count <= len(trunk)
+            and env_flag("HALO_FSDP_MIXED_RESHARD", True)
+        )
+        if use_mixed:
+            p_n = pinned_layer_count
+            p_units = _layer_units(
+                trunk[:p_n], splits[:p_n], left_out[:p_n], _DEFAULT_SMALL_LAYERS_PER_UNIT, calls[:p_n]
+            )
+            u_units = [
+                [i + p_n for i in u]
+                for u in _layer_units(trunk[p_n:], splits[p_n:], left_out[p_n:], per_unit, calls[p_n:])
+            ]
+            unit_specs = [(u, False) for u in p_units] + [(u, True) for u in u_units]
+        else:
+            unit_specs = [(u, reshard_after_forward) for u in _layer_units(trunk, splits, left_out, per_unit, calls)]
         if head is not None:
-            units.append([len(trunk)])
-        for unit in units:
+            unit_specs.append(([len(trunk)], reshard_after_forward))
+        prefetch_roots: list[nn.Module] = []
+        for unit, unit_reshard in unit_specs:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
-                    _shard(module, reserved=root_reserved)
-            _shard(*unit_layers, reserved=root_reserved)
+                    _shard(module, reserved=root_reserved, reshard=unit_reshard)
+            _shard(*unit_layers, reserved=root_reserved, reshard=unit_reshard)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            if unit_reshard:
+                prefetch_roots.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
-        _shard(embed_backbone, reserved=root_reserved)
+        if (
+            reshard_after_forward
+            and len(prefetch_roots) > 1
+            and getattr(dp_mesh, "device_type", None) == "cuda"
+            and all(isinstance(module, FSDPModule) for module in prefetch_roots)
+            and not is_looped(getattr(model, "config", None))
+        ):
+            for idx in range(len(prefetch_roots) - 1):
+                prefetch_roots[idx].set_modules_to_forward_prefetch([prefetch_roots[idx + 1]])
+            for idx in range(1, len(prefetch_roots)):
+                prefetch_roots[idx].set_modules_to_backward_prefetch([prefetch_roots[idx - 1]])
+        for _mm_tower in _frozen_multimodal_towers(model):
+            _shard(_mm_tower, reserved=root_reserved, reshard=True)
+            sharded += 1
+        _shard(embed_backbone, reserved=root_reserved, reshard=False if (pin_nonlayers and use_mixed) else None)
         sharded += 1
         if split_off and is_global_main_process():
             logger.info(
@@ -420,6 +1029,9 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    layers_per_unit: int | None = None,
+    pinned_layer_count: int = 0,
+    pin_nonlayers: bool = False,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -433,7 +1045,7 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
+        logger.info(f"    - Decoder layers per shard group: {layers_per_unit or layers_per_shard_group(reshard_after_forward)}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:
@@ -445,6 +1057,9 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        layers_per_unit=layers_per_unit,
+        pinned_layer_count=pinned_layer_count,
+        pin_nonlayers=pin_nonlayers,
     )
 
     if is_global_main_process():
@@ -506,6 +1121,8 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    allow_auto_reshard: bool = True,
+    tokens_per_rank: int = 0,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
@@ -518,7 +1135,181 @@ def apply_fsdp2_for_dp(
 
     _require_single_device_params(model)
 
-    dp_mesh = build_dp_mesh(dp_size, dp_replicate_size=dp_replicate_size, dp_group=dp_group)
+    caller_ignored = list(ignored_params or ())
+    caller_ignored_set = IdentityParamSet(caller_ignored)
+    pinned_frozen: list[nn.Parameter] = []
+    pinned_layer_count = 0
+    pinned_nonlayers_flag = False
+    streamer_dp_mesh: DeviceMesh | None = None
+    layers = decoder_layers(backbone_with_layers(model) or model) or []
+    if (
+        not reshard_after_forward
+        and allow_auto_reshard
+        and dp_size >= 2
+        and torch.cuda.is_available()
+        and env_flag("HALO_FSDP_AUTO_RESHARD", True)
+    ):
+        layer_param_ids: set[int] = set()
+        layer_frozen_bytes: list[int] = []
+        for layer in layers:
+            lb = 0
+            for p in layer.parameters():
+                layer_param_ids.add(id(p))
+                if not p.requires_grad and p not in caller_ignored_set and p.is_cuda:
+                    lb += p.numel() * p.element_size()
+            layer_frozen_bytes.append(lb)
+        frozen_towers = _frozen_multimodal_towers(model)
+        tower_param_ids = {id(p) for t in frozen_towers for p in t.parameters()}
+        tower_frozen_bytes = sum(p.numel() * p.element_size() for t in frozen_towers for p in t.parameters())
+        if tower_frozen_bytes > 0 and is_global_main_process():
+            logger.info(
+                f"  Frozen multimodal tower isolation: {len(frozen_towers)} tower(s), "
+                f"{tower_frozen_bytes / 2**30:.2f} GiB kept FSDP2-sharded (never pinned)"
+            )
+        nonlayer_frozen_bytes = sum(
+            p.numel() * p.element_size()
+            for p in model.parameters()
+            if not p.requires_grad
+            and p not in caller_ignored_set
+            and p.is_cuda
+            and id(p) not in layer_param_ids
+            and id(p) not in tower_param_ids
+        )
+        total_mem = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        eff_total_mem = max(0, total_mem - (tower_frozen_bytes // dp_size))
+        pin_plan = choose_frozen_pin_plan(
+            total_device_bytes=eff_total_mem,
+            dp_size=dp_size,
+            layer_frozen_bytes=layer_frozen_bytes,
+            nonlayer_frozen_bytes=nonlayer_frozen_bytes,
+            hidden_size=_model_hidden_size(model),
+            tokens_per_rank=tokens_per_rank,
+        )
+        streamed_active = False
+        if (
+            (pin_plan.pin_layers > 0 or pin_plan.pin_nonlayers or pin_plan.reshard_after_forward)
+            and dp_replicate_size == 1
+            and env_flag("HALO_FROZEN_STREAMER", True)
+        ):
+            streamer_dp_mesh = build_dp_mesh(dp_size, dp_replicate_size=dp_replicate_size, dp_group=dp_group)
+            _streamer, streamed_ignored = install_frozen_layer_streamer(
+                list(layers),
+                pin_count=pin_plan.pin_layers,
+                dp_group=streamer_dp_mesh.get_group(),
+                dp_size=dp_size,
+                dp_rank=streamer_dp_mesh.get_local_rank(),
+            )
+            if streamed_ignored:
+                streamed_active = True
+                seen_ids: set[int] = set()
+                for p in streamed_ignored:
+                    if p not in caller_ignored_set and id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        pinned_frozen.append(p)
+                for layer in layers:
+                    for p in layer.parameters():
+                        if not p.requires_grad and p not in caller_ignored_set and p.is_cuda and id(p) not in seen_ids:
+                            seen_ids.add(id(p))
+                            pinned_frozen.append(p)
+                if pin_plan.pin_nonlayers:
+                    for p in model.parameters():
+                        if (
+                            not p.requires_grad
+                            and p not in caller_ignored_set
+                            and p.is_cuda
+                            and id(p) not in layer_param_ids
+                            and id(p) not in tower_param_ids
+                            and id(p) not in seen_ids
+                        ):
+                            seen_ids.add(id(p))
+                            pinned_frozen.append(p)
+                    reshard_after_forward = False
+                    pinned_layer_count = len(layers)
+                    pinned_nonlayers_flag = True
+                else:
+                    reshard_after_forward = True
+                    pinned_layer_count = len(layers)
+                    pinned_nonlayers_flag = False
+                if is_global_main_process():
+                    logger.info(
+                        f"  FrozenLayerWeightStreamer active: {pin_plan.pin_layers}/{len(layers)} pinned + "
+                        f"{len(layers) - pin_plan.pin_layers} double-buffered streamed "
+                        f"(pin_nonlayers={pin_plan.pin_nonlayers}, root_reshard={reshard_after_forward}, "
+                        f"tokens/rank={tokens_per_rank})"
+                    )
+        if not streamed_active:
+            if pin_plan.pin_layers > 0 or pin_plan.pin_nonlayers:
+                for li in range(pin_plan.pin_layers):
+                    for p in layers[li].parameters():
+                        if not p.requires_grad and p not in caller_ignored_set and p.is_cuda:
+                            pinned_frozen.append(p)
+                if pin_plan.pin_nonlayers:
+                    for p in model.parameters():
+                        if (
+                            not p.requires_grad
+                            and p not in caller_ignored_set
+                            and p.is_cuda
+                            and id(p) not in layer_param_ids
+                            and id(p) not in tower_param_ids
+                        ):
+                            pinned_frozen.append(p)
+                reshard_after_forward = pin_plan.reshard_after_forward
+                pinned_layer_count = pin_plan.pin_layers
+                pinned_nonlayers_flag = pin_plan.pin_nonlayers
+                if is_global_main_process():
+                    pin_gib = sum(p.numel() * p.element_size() for p in pinned_frozen) / (1024**3)
+                    logger.info(
+                        f"  Memory-aware FSDP2 frozen pinning: pinned {pin_plan.pin_layers}/{len(layers)} "
+                        f"layers + nonlayers={pin_plan.pin_nonlayers} ({pin_gib:.2f} GiB), "
+                        f"reshard_after_forward={reshard_after_forward} (tokens/rank={tokens_per_rank})"
+                    )
+            elif pin_plan.reshard_after_forward:
+                reshard_after_forward = True
+                if is_global_main_process():
+                    frozen_gib = (nonlayer_frozen_bytes + sum(layer_frozen_bytes)) / (1024**3)
+                    logger.info(
+                        f"  Auto-enabling FSDP2 reshard_after_forward=True with explicit layer prefetch "
+                        f"(frozen FSDP base {frozen_gib:.1f} GiB > 40% of {total_mem / 2**30:.1f} GiB GPU)"
+                    )
+    if (
+        not pinned_frozen
+        and not reshard_after_forward
+        and dp_size >= 2
+        and torch.cuda.is_available()
+        and fsdp_pin_frozen_enabled()
+    ):
+        total_mem = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        cand = [
+            p for p in model.parameters() if not p.requires_grad and p not in caller_ignored_set and p.is_cuda
+        ]
+        cand_bytes = sum(p.numel() * p.element_size() for p in cand)
+        if 0 < cand_bytes <= int(0.15 * total_mem):
+            pinned_frozen = cand
+            if is_global_main_process():
+                logger.info(
+                    f"  Memory-aware FSDP2 frozen pinning: pinned {len(cand)} compact frozen params "
+                    f"({cand_bytes / 2**30:.2f} GiB)"
+                )
+    effective_ignored = caller_ignored + pinned_frozen
+    auto_lpu: int | None = None
+    if not reshard_after_forward and dp_size >= 2 and torch.cuda.is_available() and layers:
+        eff_set = IdentityParamSet(effective_ignored)
+        unignored_layer_bytes = sum(
+            p.numel() * p.element_size()
+            for layer in layers
+            for p in layer.parameters()
+            if p not in eff_set
+        )
+        auto_lpu = resolve_auto_layers_per_unit(
+            reshard_after_forward=reshard_after_forward,
+            avg_unignored_layer_bytes=unignored_layer_bytes // len(layers),
+            num_layers=len(layers),
+        )
+    dp_mesh = (
+        streamer_dp_mesh
+        if streamer_dp_mesh is not None
+        else build_dp_mesh(dp_size, dp_replicate_size=dp_replicate_size, dp_group=dp_group)
+    )
     _apply_fsdp2(
         model,
         dp_mesh,
@@ -529,10 +1320,14 @@ def apply_fsdp2_for_dp(
             if dp_replicate_size > 1
             else "1D full-shard"
         ),
-        ignored_params=ignored_params,
+        ignored_params=effective_ignored or None,
         reshard_after_forward=reshard_after_forward,
+        layers_per_unit=auto_lpu,
+        pinned_layer_count=pinned_layer_count,
+        pin_nonlayers=pinned_nonlayers_flag,
     )
-    replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
+    # Only broadcast caller-provided replicated params (not immutable pretrained frozen weights we pinned).
+    replicated = IdentityParamSet(caller_ignored if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
     if broadcast and is_global_main_process():
         logger.info(f"  ✓ {broadcast} replicated parameters start from their first copy")
