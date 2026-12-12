@@ -138,6 +138,17 @@ class MiniCPM3HeadTransform(HeadTransformSpec):
         return HeadTransform(hidden_scale=1.0 / text_config(config).logits_scaling)
 
 
+class MuseGlimmerHeadTransform(HeadTransformSpec):
+    """``output_multiplier`` scales the logits before ``final_logit_softcapping``."""
+
+    HF_MODULE_NAMES = ("MuseGlimmerForConditionalGeneration",)
+
+    @classmethod
+    def transform(cls, config) -> HeadTransform:
+        text = text_config(config)
+        return HeadTransform(logit_scale=text.output_multiplier, softcap=text.final_logit_softcapping)
+
+
 def build_head_transform_spec_map() -> dict[str, type[HeadTransformSpec]]:
     return build_class_claim_map(HeadTransformSpec, "HF causal-LM head class name")
 

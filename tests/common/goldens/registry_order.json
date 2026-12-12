@@ -295,6 +295,7 @@
   "Qwen4ExpTextModel"
  ],
  "head transform claims": {
+  "MuseGlimmerForConditionalGeneration": "MuseGlimmerHeadTransform",
   "MiniCPM3ForCausalLM": "MiniCPM3HeadTransform",
   "FalconH1ForCausalLM": "FalconH1HeadTransform",
   "GraniteForCausalLM": "GraniteHeadTransform",
@@ -318,6 +319,31 @@
   "vllm": "VLLMWeightSyncClient"
  },
  "liger family specs": [
+  {
+   "model_types": [
+    "muse_glimmer",
+    "muse_glimmer_text"
+   ],
+   "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
+   "rms_norm": [
+    "MuseGlimmerRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "native",
+   "gated_rms_norm": [],
+   "glu_mlp": [
+    "MuseGlimmerTextMLP"
+   ],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
   {
    "model_types": [
     "mistral4"

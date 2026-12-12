@@ -481,6 +481,18 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_chunked_logprob_precision.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_fa4_trainable_sink_rescale.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_muse_glimmer_ops.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu"), timeout=600
+    ),
+    "kernels/test_lorafusion.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu"), timeout=600
+    ),
+    "kernels/test_fused_lora.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu"), timeout=300
+    ),
+    "kernels/test_fused_lce.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu"), timeout=300
+    ),
     "kernels/test_nemotron_mamba_mixer.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),

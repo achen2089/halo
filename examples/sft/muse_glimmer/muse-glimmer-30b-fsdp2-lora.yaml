@@ -1,0 +1,33 @@
+# Meta Muse-Glimmer-30B LoRA SFT on 8x80GB GPUs (FSDP2): text-tower attention (including gate_proj) and MLP adapters.
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+dataset: HuggingFaceH4/ultrachat_200k
+dataset_split: train_sft
+use_liger_kernel: true
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+pad_token: "<|finetune_right_pad|>"
+assistant_message_template: "<|start|>assistant to=user<|message|>"
+chat_template: "{{- bos_token -}}{% for m in messages %}{% if m.role=='assistant' %}<|start|>assistant to=user<|message|>{{ m.content }}<|eot|>{% else %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endif %}{% endfor %}"
+force_chat_template: true
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+max_length: 8192
+train_on_completions_only: true
+remove_unused_columns: false
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+optim: adamw_torch_fused
+max_grad_norm: 1.0
+logging_steps: 10
+save_strategy: steps
+save_steps: 200
+output_dir: outputs/muse-glimmer-30b-fsdp2-lora
+enable_efficiency_metrics: true

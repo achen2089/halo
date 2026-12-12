@@ -1,0 +1,45 @@
+# Meta Muse-Glimmer-30B LoRA SFT (FSDP2 across 8 GPUs): text-tower attention (including gate_proj) and MLP adapters,
+# matching Halo's reference benchmark protocol (agent-docs/optimization/reference-benchmarks.md).
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: true
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+pad_token: "<|finetune_right_pad|>"
+assistant_message_template: "<|start|>assistant to=user<|message|>"
+chat_template: "{{- bos_token -}}{% for m in messages %}{% if m.role=='assistant' %}<|start|>assistant to=user<|message|>{{ m.content }}<|eot|>{% else %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>{% endif %}{% endfor %}"
+force_chat_template: true
+learning_rate: 1.0e-04
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: identical to Halo's reference benchmark configs ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

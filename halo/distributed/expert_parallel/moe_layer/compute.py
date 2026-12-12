@@ -12,6 +12,7 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
+from halo.kernels.fused_lora import fused_grouped_expert_lora, fused_lora_enabled
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
@@ -298,6 +299,24 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted."""
+        if (
+            self._expert_adapters_enabled
+            and weight_attr in self._expert_lora_attrs
+            and self._lowp is None
+            and fused_lora_enabled()
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        ):
+            base_param = getattr(self, weight_attr)
+            if not base_param.requires_grad and x.is_cuda:
+                base_w = base_param.to(out_dtype)
+                lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
+                lora_b = getattr(self, f"{weight_attr}_lora_B").to(out_dtype)
+                drop = self.expert_lora_dropout
+                active_drop = isinstance(drop, nn.Dropout) and drop.p > 0.0 and drop.training
+                x_drop = drop(x) if active_drop else None
+                return fused_grouped_expert_lora(
+                    x, base_w, lora_a, lora_b, offs, self.expert_lora_scaling, x_drop=x_drop
+                )
         out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).

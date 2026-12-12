@@ -120,6 +120,17 @@ class LigerFamilySpec:
 # and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
 # unfused head.
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
+    # Muse-Glimmer. `MuseGlimmerRMSNorm` (embed, QK, final and vision norms) runs on torch's fused kernel in
+    # Gemma fp32 mode, and `MuseGlimmerTextMLP` on the fused SwiGLU kernel. Centered sandwich norms, QK+RoPE,
+    # gated attention and the softcapped 202k-vocab head run on `halo/models/families/muse_glimmer.py`.
+    LigerFamilySpec(
+        model_types=("muse_glimmer", "muse_glimmer_text"),
+        modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rms_norm=("MuseGlimmerRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+        glu_mlp=("MuseGlimmerTextMLP",),
+    ),
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
     LigerFamilySpec(

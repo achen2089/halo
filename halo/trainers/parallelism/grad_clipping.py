@@ -3,6 +3,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable
 
@@ -24,6 +25,21 @@ def require_l2(norm_type, path: str) -> None:
             f"{path} gradient clipping sums squared L2 norms across shards and supports norm_type=2 only, "
             f"got {norm_type}."
         )
+
+
+def _clip_source(parameters, model):
+    """Recognize only a fresh, recursive, whole-model iterator from Module.parameters."""
+    if (
+        model is not None
+        and inspect.isgenerator(parameters)
+        and parameters.gi_code is nn.Module.parameters.__code__
+        and inspect.getgeneratorstate(parameters) == inspect.GEN_CREATED
+    ):
+        frame = parameters.gi_frame.f_locals
+        if frame.get("self") is model and frame.get("recurse") is True:
+            parameters.close()
+            return model
+    return parameters
 
 
 def trainable_clip_params(parameters) -> list[nn.Parameter]:
@@ -50,6 +66,12 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if len(shards) >= 64 and shards[0].is_cuda and shards[0].device == torch.device(device):
+        from halo.kernels.grad_l2 import fused_grad_norm_sq  # noqa: PLC0415
+
+        fused = fused_grad_norm_sq(shards)
+        if fused is not None:
+            return fused
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -128,19 +150,45 @@ class GradientClippingMixin:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
-            params = trainable_clip_params(parameters)
-            # Structural, never grad-presence: the sync and the norm issue collectives.
+            if path == "Data-parallel FSDP2":
+                parameters = _clip_source(parameters, getattr(self, "model", None))
+            if hasattr(parameters, "parameters"):
+                cached = getattr(self, "_halo_cached_clip_params", None)
+                if cached is None or cached[0] is not parameters:
+                    params = trainable_clip_params(parameters)
+                    self._halo_cached_clip_params = (parameters, params)
+                else:
+                    params = cached[1]
+            else:
+                params = trainable_clip_params(parameters)
             if not params:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
             global_norm = self._compute_global_grad_norm(params)
-            # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
+            if defer_to_optimizer:
+                deferred = getattr(self, "_halo_cached_defer_opt", None)
+                if deferred is None:
+                    deferred = self._grad_scale_deferring_optimizer(params)
+                    if deferred is not None:
+                        self._halo_cached_defer_opt = deferred
+            else:
+                deferred = None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
+                exp_div = getattr(self, "_halo_deferred_expert_divisor", None)
+                if exp_div is not None:
+                    self._halo_deferred_expert_divisor = None
+                    raw_opt = getattr(self, "optimizer", None)
+                    inner_opt = getattr(raw_opt, "optimizer", raw_opt)
+                    if hasattr(inner_opt, "_expert_grad_factor"):
+                        inner_opt._expert_grad_factor = None
+                    e_ids = self._get_sharded_expert_param_ids()
+                    e_grads = [p.grad for p in params if p.grad is not None and id(p) in e_ids]
+                    if e_grads:
+                        torch._foreach_mul_(e_grads, 1.0 / exp_div)
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
@@ -162,40 +210,84 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
-        total_norm_sq = norm_sq["other"]
-        if self._device_mesh is not None:
-            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
-            )
-        elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
-
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
-            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-            if ep_cfg.dispatch_ep_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+        exp_div = getattr(self, "_halo_deferred_expert_divisor", None)
+        buckets = self._bucket_grad_shards(params)
+        if (
+            self._device_mesh is None
+            and self._fsdp_wrapped
+            and self._ep_config is not None
+            and self._ep_config.expert_tp_size <= 1
+        ):
+            fsdp_grp = getattr(self, "_halo_cached_fsdp_norm_group", None)
+            if fsdp_grp is None:
+                expert_ids = self._get_sharded_expert_param_ids()
+                sharded = next(
+                    (
+                        p
+                        for p in self._top_level_model().parameters()
+                        if id(p) not in expert_ids and isinstance(p, DTensor)
+                    ),
+                    None,
+                )
+                fsdp_grp = (
+                    self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                )
+                self._halo_cached_fsdp_norm_group = fsdp_grp
+            ep_grp = self._ep_config.dispatch_ep_group
+            if ep_grp is not None and (
+                fsdp_grp is ep_grp
+                or (dist.get_world_size(fsdp_grp) == dist.get_world_size(ep_grp) == dist.get_world_size())
+            ):
+                if exp_div is not None:
+                    inv_sq = 1.0 / (float(exp_div) * float(exp_div))
+                    merged_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device) + (
+                        local_grad_norm_sq(buckets["expert"], device=device) * inv_sq
+                    )
+                else:
+                    merged_sq = local_grad_norm_sq(buckets["fsdp_full"] + buckets["expert"], device=device)
+                dist.all_reduce(merged_sq, op=dist.ReduceOp.SUM, group=ep_grp)
+                total_norm_sq = local_grad_norm_sq(buckets["other"], device=device) + merged_sq
+            else:
+                norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
+                if exp_div is not None:
+                    norm_sq["expert"] = norm_sq["expert"] * (1.0 / (float(exp_div) * float(exp_div)))
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=fsdp_grp)
+                if ep_grp is not None:
+                    dist.all_reduce(norm_sq["expert"], op=dist.ReduceOp.SUM, group=ep_grp)
+                total_norm_sq = norm_sq["other"] + norm_sq["fsdp_full"] + norm_sq["expert"]
+        else:
+            norm_sq = {name: local_grad_norm_sq(shards, device=device) for name, shards in buckets.items()}
+            if exp_div is not None:
+                norm_sq["expert"] = norm_sq["expert"] * (1.0 / (float(exp_div) * float(exp_div)))
+            total_norm_sq = norm_sq["other"]
+            if self._device_mesh is not None:
+                total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
+                    norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+                )
+            elif self._fsdp_wrapped:
+                group = getattr(self, "_halo_cached_fsdp_norm_group", None)
+                if group is None:
+                    expert_ids = self._get_sharded_expert_param_ids()
+                    sharded = next(
+                        (
+                            p
+                            for p in self._top_level_model().parameters()
+                            if id(p) not in expert_ids and isinstance(p, DTensor)
+                        ),
+                        None,
+                    )
+                    group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                    self._halo_cached_fsdp_norm_group = group
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            ep_cfg = self._ep_config
+            if ep_cfg is not None:
+                expert_norm_sq = norm_sq["expert"]
+                if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+                if ep_cfg.dispatch_ep_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = total_norm_sq + expert_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
@@ -204,15 +296,33 @@ class GradientClippingMixin:
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
+        ckey = (id(params), len(params))
+        cached = getattr(self, "_halo_bucket_plan", None)
+        if cached is not None and cached[0] == ckey:
+            shards: dict[str, list[torch.Tensor]] = {
+                name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
+            }
+            valid = True
+            for bucket, p, is_dt in cached[1]:
+                g = p.grad
+                if g is not None:
+                    if hasattr(g, "_local_tensor") != is_dt:
+                        valid = False
+                        break
+                    shards[bucket].append(g._local_tensor if is_dt else g)
+            if valid:
+                return shards
+            self._halo_bucket_plan = None
         expert_ids = self._get_sharded_expert_param_ids()
         # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
         tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
-        shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        }
+        shards = {name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")}
+        plan_list: list[tuple[str, nn.Parameter, bool]] = []
+        all_have_grad = True
         for param in params:
             grad = param.grad
             if grad is None:
+                all_have_grad = False
                 continue
             is_dtensor = isinstance(grad, DTensor)
             tp_disjoint = id(param) in tp_sharded_plain_ids
@@ -225,6 +335,9 @@ class GradientClippingMixin:
             else:
                 bucket = "other"
             shards[bucket].append(grad._local_tensor if is_dtensor else grad)
+            plan_list.append((bucket, param, is_dtensor))
+        if all_have_grad and plan_list:
+            self._halo_bucket_plan = (ckey, plan_list)
         return shards
 
     @staticmethod
