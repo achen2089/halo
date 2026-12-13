@@ -1,0 +1,1030 @@
+{
+  "row": "muse-glimmer-30b-sft-lora-fsdp2",
+  "method": "sft",
+  "launcher": "torchrun",
+  "unit": "tokens",
+  "model": {
+    "id": "meta-models/Muse-Glimmer-30B",
+    "revision": "1297fd7dfeac4598948a5d15886968435c81c2b7"
+  },
+  "cpus_pinned": null,
+  "warm_up": "run",
+  "base_commit": "e4048dd7cbbfbc71dacf58281fa0f9063675af9f",
+  "head_commit": "53dd2c62af7cb22db7c794c9f65ed60cd79a6210",
+  "head": {
+    "commit": "53dd2c62af7cb22db7c794c9f65ed60cd79a6210",
+    "modified": false,
+    "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "head_changed_during_run": false,
+  "config": "scripts/benchmarks/meta/muse_glimmer_30b_sft_lora_fsdp2.yaml",
+  "kit": {},
+  "kit_modified": false,
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "world_size": 8,
+  "versions": {
+    "cuda": "13.0",
+    "ngc_pytorch": "26.03",
+    "torch": "2.11.0+cu130",
+    "transformers": "5.24.1"
+  },
+  "data_sha256": {
+    "1024": "b611e2e0e56b355fbf671d92a81e94ae2b06e96d62be75039ac47416d9e08a42",
+    "2048": "e41dc19567393094cdd722bd8f3dca270b9d7a92a8f3e2fb819aa45a73170ffe",
+    "4096": "7a1085df7b72cba81010e6ad5214038b0dc830e1836910c90cc20dd418c6a375",
+    "8192": "329422f8be3f1dac939e0f0b02f48db86a47771c7aad003e93d37c29c8719d7e",
+    "16384": "bfff11da1f676d4daeee842df5da57dcb1550c65ffc742b6a9adb7a2445f12b7",
+    "32768": "23ecb19317d372e583e0a03e43035df11dbc75295682ef53a165e2e6e71419c6"
+  },
+  "repeats": 3,
+  "steps": 25,
+  "seed": 42,
+  "points_complete": true,
+  "points_missing": [],
+  "points_outside_row": [],
+  "row_points": [
+    {
+      "key": "1024x1",
+      "measured": "1024x1",
+      "label": "seq 1k, batch 1"
+    },
+    {
+      "key": "1024xmax",
+      "measured": "1024x5",
+      "label": "seq 1k, largest batch that fits (5)"
+    },
+    {
+      "key": "2048x1",
+      "measured": "2048x1",
+      "label": "seq 2k, batch 1"
+    },
+    {
+      "key": "2048xmax",
+      "measured": "2048x2",
+      "label": "seq 2k, largest batch that fits (2)"
+    },
+    {
+      "key": "4096x1",
+      "measured": "4096x1",
+      "label": "seq 4k, batch 1"
+    },
+    {
+      "key": "4096xmax",
+      "measured": "4096x1",
+      "label": "seq 4k, largest batch that fits (1)"
+    },
+    {
+      "key": "8192x1",
+      "measured": "8192x1",
+      "label": "seq 8k, batch 1"
+    },
+    {
+      "key": "8192xmax",
+      "measured": "8192x1",
+      "label": "seq 8k, largest batch that fits (1)"
+    },
+    {
+      "key": "16384x1",
+      "measured": "16384x1",
+      "label": "seq 16k, batch 1"
+    },
+    {
+      "key": "16384xmax",
+      "measured": "16384x1",
+      "label": "seq 16k, largest batch that fits (1)"
+    },
+    {
+      "key": "32768x1",
+      "measured": "32768x1",
+      "label": "seq 32k, batch 1"
+    },
+    {
+      "key": "32768xmax",
+      "measured": "32768x1",
+      "label": "seq 32k, largest batch that fits (1)"
+    }
+  ],
+  "max_batch": [
+    {
+      "seq": 1024,
+      "found": 5,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x1"
+        },
+        {
+          "batch": 2,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x2"
+        },
+        {
+          "batch": 4,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x4"
+        },
+        {
+          "batch": 8,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x8"
+        },
+        {
+          "batch": 6,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x6"
+        },
+        {
+          "batch": 5,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/1024x5"
+        }
+      ]
+    },
+    {
+      "seq": 2048,
+      "found": 2,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/2048x1"
+        },
+        {
+          "batch": 2,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/2048x2"
+        },
+        {
+          "batch": 4,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/2048x4"
+        },
+        {
+          "batch": 3,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/2048x3"
+        }
+      ]
+    },
+    {
+      "seq": 4096,
+      "found": 1,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "fits",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/4096x1"
+        },
+        {
+          "batch": 2,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/4096x2"
+        }
+      ]
+    },
+    {
+      "seq": 8192,
+      "found": 0,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/8192x1"
+        }
+      ]
+    },
+    {
+      "seq": 16384,
+      "found": 0,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/16384x1"
+        }
+      ]
+    },
+    {
+      "seq": 32768,
+      "found": 0,
+      "max_batch_tokens": 65536,
+      "probes": [
+        {
+          "batch": 1,
+          "outcome": "does not fit",
+          "dir": "/share/halo-comp/runs/meta_official_w9/max-batch/32768x1"
+        }
+      ]
+    }
+  ],
+  "points": [
+    {
+      "point": "seq 1k, batch 1",
+      "key": "1024x1",
+      "fit_problems": [],
+      "base_fits": true,
+      "base_peak_allocated_gib": 66.99593925476074,
+      "head_fits": true,
+      "head_peak_allocated_gib": 62.92669725418091,
+      "base_rate": 1318.3109803287123,
+      "base_repeats": [
+        1295.9242535218564,
+        1318.3109803287123,
+        1351.4577196215191
+      ],
+      "base_time_to_first_step_s": 101.81268572807312,
+      "base_launches": [
+        {
+          "tokens_per_second_per_gpu": 1295.9242535218564,
+          "peak_mem_allocated_gib": 66.99593925476074,
+          "peak_mem_reserved_gib": 74.375,
+          "time_to_first_step_s": 100.07278752326965,
+          "step1_loss": 0.786088228225708,
+          "loss_mean": 0.8857938746611277,
+          "grad_norm_median": 0.3662109375,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/base-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 1318.3109803287123,
+          "peak_mem_allocated_gib": 66.99593925476074,
+          "peak_mem_reserved_gib": 74.375,
+          "time_to_first_step_s": 101.81268572807312,
+          "step1_loss": 0.786088228225708,
+          "loss_mean": 0.8844336494803429,
+          "grad_norm_median": 0.3291015625,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/base-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 1351.4577196215191,
+          "peak_mem_allocated_gib": 66.99593925476074,
+          "peak_mem_reserved_gib": 74.375,
+          "time_to_first_step_s": 104.71637535095215,
+          "step1_loss": 0.786088228225708,
+          "loss_mean": 0.8841607496142387,
+          "grad_norm_median": 0.330078125,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/base-3"
+        }
+      ],
+      "head_rate": 4544.760282573531,
+      "head_repeats": [
+        4552.043019566785,
+        4532.5883341413755,
+        4544.760282573531
+      ],
+      "head_time_to_first_step_s": 95.64691638946533,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 4552.043019566785,
+          "peak_mem_allocated_gib": 62.92669725418091,
+          "peak_mem_reserved_gib": 63.716796875,
+          "time_to_first_step_s": 96.89351320266724,
+          "step1_loss": 0.78484046459198,
+          "loss_mean": 0.8840488667289416,
+          "grad_norm_median": 0.3360864222049713,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 4532.5883341413755,
+          "peak_mem_allocated_gib": 62.92669725418091,
+          "peak_mem_reserved_gib": 63.697265625,
+          "time_to_first_step_s": 95.64691638946533,
+          "step1_loss": 0.78484046459198,
+          "loss_mean": 0.8833340679605802,
+          "grad_norm_median": 0.3095674514770508,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 4544.760282573531,
+          "peak_mem_allocated_gib": 62.92669725418091,
+          "peak_mem_reserved_gib": 63.697265625,
+          "time_to_first_step_s": 94.75990438461304,
+          "step1_loss": 0.78484046459198,
+          "loss_mean": 0.8842654526233673,
+          "grad_norm_median": 0.31526829302310944,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x1/head-3"
+        }
+      ],
+      "noise_margin": 0.03931921586354973,
+      "within_noise": false,
+      "speedup": 3.4474113850135155,
+      "checks": {
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "step1_loss": {
+          "head": [
+            0.78484046459198,
+            0.78484046459198,
+            0.78484046459198
+          ],
+          "band": [
+            0.7782273459434509,
+            0.7939491105079651
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        },
+        "loss_mean": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    },
+    {
+      "point": "seq 1k, batch 5",
+      "key": "1024x5",
+      "fit_problems": [],
+      "base_fits": true,
+      "base_peak_allocated_gib": 75.6735987663269,
+      "head_fits": true,
+      "head_peak_allocated_gib": 67.4355673789978,
+      "base_rate": 736.167217342951,
+      "base_repeats": [
+        736.167217342951,
+        725.8933192265823,
+        754.6417488342464
+      ],
+      "base_time_to_first_step_s": 101.08328294754028,
+      "base_launches": [
+        {
+          "tokens_per_second_per_gpu": 736.167217342951,
+          "peak_mem_allocated_gib": 75.6735987663269,
+          "peak_mem_reserved_gib": 76.98046875,
+          "time_to_first_step_s": 97.89256453514099,
+          "step1_loss": 0.8910152912139893,
+          "loss_mean": 0.8924175153175989,
+          "grad_norm_median": 0.1435546875,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/base-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 725.8933192265823,
+          "peak_mem_allocated_gib": 75.6735987663269,
+          "peak_mem_reserved_gib": 76.98046875,
+          "time_to_first_step_s": 104.44571852684021,
+          "step1_loss": 0.8910152912139893,
+          "loss_mean": 0.8928259834647179,
+          "grad_norm_median": 0.16943359375,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/base-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 754.6417488342464,
+          "peak_mem_allocated_gib": 75.6735987663269,
+          "peak_mem_reserved_gib": 76.98046875,
+          "time_to_first_step_s": 101.08328294754028,
+          "step1_loss": 0.8910152912139893,
+          "loss_mean": 0.8925726016362509,
+          "grad_norm_median": 0.154296875,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/base-3"
+        }
+      ],
+      "head_rate": 5129.8181831964,
+      "head_repeats": [
+        5129.8181831964,
+        5127.5603402622755,
+        5136.697809524122
+      ],
+      "head_time_to_first_step_s": 100.58080720901489,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 5129.8181831964,
+          "peak_mem_allocated_gib": 67.4355673789978,
+          "peak_mem_reserved_gib": 67.96484375,
+          "time_to_first_step_s": 106.29201221466064,
+          "step1_loss": 0.8908653259277344,
+          "loss_mean": 0.8921824619174004,
+          "grad_norm_median": 0.15858715772628784,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 5127.5603402622755,
+          "peak_mem_allocated_gib": 67.4355673789978,
+          "peak_mem_reserved_gib": 68.0625,
+          "time_to_first_step_s": 100.58080720901489,
+          "step1_loss": 0.8908653259277344,
+          "loss_mean": 0.8922171915570895,
+          "grad_norm_median": 0.16709118336439133,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 5136.697809524122,
+          "peak_mem_allocated_gib": 67.4355673789978,
+          "peak_mem_reserved_gib": 67.96484375,
+          "time_to_first_step_s": 100.11833500862122,
+          "step1_loss": 0.8908653259277344,
+          "loss_mean": 0.8920198927323023,
+          "grad_norm_median": 0.16378754377365112,
+          "dir": "/share/halo-comp/runs/meta_official_w9/1024x5/head-3"
+        }
+      ],
+      "noise_margin": 0.030594070488974216,
+      "within_noise": false,
+      "speedup": 6.968278486661574,
+      "checks": {
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "step1_loss": {
+          "head": [
+            0.8908653259277344,
+            0.8908653259277344,
+            0.8908653259277344
+          ],
+          "band": [
+            0.8821051383018493,
+            0.8999254441261292
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        },
+        "loss_mean": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    },
+    {
+      "point": "seq 2k, batch 1",
+      "key": "2048x1",
+      "fit_problems": [],
+      "base_fits": true,
+      "base_peak_allocated_gib": 68.99276494979858,
+      "head_fits": true,
+      "head_peak_allocated_gib": 70.8131742477417,
+      "base_rate": 2005.0877332697728,
+      "base_repeats": [
+        2002.7604759836731,
+        2011.2608945788793,
+        2005.0877332697728
+      ],
+      "base_time_to_first_step_s": 102.23220157623291,
+      "base_launches": [
+        {
+          "tokens_per_second_per_gpu": 2002.7604759836731,
+          "peak_mem_allocated_gib": 68.99276494979858,
+          "peak_mem_reserved_gib": 75.89453125,
+          "time_to_first_step_s": 100.60924100875854,
+          "step1_loss": 0.8966602683067322,
+          "loss_mean": 0.8983985632658005,
+          "grad_norm_median": 0.22314453125,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/base-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 2011.2608945788793,
+          "peak_mem_allocated_gib": 68.99276494979858,
+          "peak_mem_reserved_gib": 75.89453125,
+          "time_to_first_step_s": 102.23220157623291,
+          "step1_loss": 0.8966602683067322,
+          "loss_mean": 0.8989606127142906,
+          "grad_norm_median": 0.2451171875,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/base-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 2005.0877332697728,
+          "peak_mem_allocated_gib": 68.99276494979858,
+          "peak_mem_reserved_gib": 75.89453125,
+          "time_to_first_step_s": 102.59591794013977,
+          "step1_loss": 0.8966602683067322,
+          "loss_mean": 0.8991377949714661,
+          "grad_norm_median": 0.23291015625,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/base-3"
+        }
+      ],
+      "head_rate": 4908.678292110805,
+      "head_repeats": [
+        4719.70416200993,
+        4908.678292110805,
+        4914.003546925557
+      ],
+      "head_time_to_first_step_s": 98.64945816993713,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 4719.70416200993,
+          "peak_mem_allocated_gib": 70.8131742477417,
+          "peak_mem_reserved_gib": 72.5234375,
+          "time_to_first_step_s": 102.39369034767151,
+          "step1_loss": 0.8962199687957764,
+          "loss_mean": 0.8985661764939626,
+          "grad_norm_median": 0.2436237558722496,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 4908.678292110805,
+          "peak_mem_allocated_gib": 70.8131742477417,
+          "peak_mem_reserved_gib": 72.5234375,
+          "time_to_first_step_s": 97.48098015785217,
+          "step1_loss": 0.8962199687957764,
+          "loss_mean": 0.8985073740283648,
+          "grad_norm_median": 0.23670199513435364,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 4914.003546925557,
+          "peak_mem_allocated_gib": 70.8131742477417,
+          "peak_mem_reserved_gib": 72.50390625,
+          "time_to_first_step_s": 98.64945816993713,
+          "step1_loss": 0.8962199687957764,
+          "loss_mean": 0.8981493761142095,
+          "grad_norm_median": 0.23815198987722397,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x1/head-3"
+        }
+      ],
+      "noise_margin": 0.01,
+      "within_noise": false,
+      "speedup": 2.448111476950705,
+      "checks": {
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "step1_loss": {
+          "head": [
+            0.8962199687957764,
+            0.8962199687957764,
+            0.8962199687957764
+          ],
+          "band": [
+            0.8876936656236648,
+            0.9056268709897995
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        },
+        "loss_mean": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    },
+    {
+      "point": "seq 2k, batch 2",
+      "key": "2048x2",
+      "fit_problems": [],
+      "base_fits": true,
+      "base_peak_allocated_gib": 73.4469895362854,
+      "head_fits": true,
+      "head_peak_allocated_gib": 68.84690761566162,
+      "base_rate": 643.5889057220381,
+      "base_repeats": [
+        643.5889057220381,
+        637.3581186056772,
+        643.8165143159697
+      ],
+      "base_time_to_first_step_s": 99.43913626670837,
+      "base_launches": [
+        {
+          "tokens_per_second_per_gpu": 643.5889057220381,
+          "peak_mem_allocated_gib": 73.4469895362854,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 99.43913626670837,
+          "step1_loss": 0.8914973735809326,
+          "loss_mean": 0.8988077367345492,
+          "grad_norm_median": 0.17724609375,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/base-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 637.3581186056772,
+          "peak_mem_allocated_gib": 73.4469895362854,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 99.29653739929199,
+          "step1_loss": 0.8914973735809326,
+          "loss_mean": 0.8991718664765358,
+          "grad_norm_median": 0.17431640625,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/base-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 643.8165143159697,
+          "peak_mem_allocated_gib": 73.4469895362854,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 99.9306628704071,
+          "step1_loss": 0.8914973735809326,
+          "loss_mean": 0.8989849959810575,
+          "grad_norm_median": 0.17724609375,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/base-3"
+        }
+      ],
+      "head_rate": 5006.38617520316,
+      "head_repeats": [
+        4941.546057627552,
+        5006.38617520316,
+        5017.468997028284
+      ],
+      "head_time_to_first_step_s": 96.51564502716064,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 4941.546057627552,
+          "peak_mem_allocated_gib": 68.84690761566162,
+          "peak_mem_reserved_gib": 69.287109375,
+          "time_to_first_step_s": 101.99789690971375,
+          "step1_loss": 0.891337513923645,
+          "loss_mean": 0.899331289033095,
+          "grad_norm_median": 0.17158781737089157,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 5006.38617520316,
+          "peak_mem_allocated_gib": 68.84690761566162,
+          "peak_mem_reserved_gib": 69.267578125,
+          "time_to_first_step_s": 96.51564502716064,
+          "step1_loss": 0.891337513923645,
+          "loss_mean": 0.8988597318530083,
+          "grad_norm_median": 0.1852455958724022,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 5017.468997028284,
+          "peak_mem_allocated_gib": 68.84690761566162,
+          "peak_mem_reserved_gib": 69.267578125,
+          "time_to_first_step_s": 95.62105417251587,
+          "step1_loss": 0.891337513923645,
+          "loss_mean": 0.8986604263385137,
+          "grad_norm_median": 0.17105790227651596,
+          "dir": "/share/halo-comp/runs/meta_official_w9/2048x2/head-3"
+        }
+      ],
+      "noise_margin": 0.023790104394437617,
+      "within_noise": false,
+      "speedup": 7.7788571721672675,
+      "checks": {
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "step1_loss": {
+          "head": [
+            0.891337513923645,
+            0.891337513923645,
+            0.891337513923645
+          ],
+          "band": [
+            0.8825823998451233,
+            0.9004123473167419
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        },
+        "loss_mean": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    },
+    {
+      "point": "seq 4k, batch 1",
+      "key": "4096x1",
+      "fit_problems": [],
+      "base_fits": true,
+      "base_peak_allocated_gib": 73.44795179367065,
+      "head_fits": true,
+      "head_peak_allocated_gib": 68.88599491119385,
+      "base_rate": 644.1843987278745,
+      "base_repeats": [
+        644.1843987278745,
+        652.8058570931294,
+        637.4165195476135
+      ],
+      "base_time_to_first_step_s": 100.87012553215027,
+      "base_launches": [
+        {
+          "tokens_per_second_per_gpu": 644.1843987278745,
+          "peak_mem_allocated_gib": 73.44795179367065,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 100.87012553215027,
+          "step1_loss": 0.9007211327552795,
+          "loss_mean": 0.8808241983254751,
+          "grad_norm_median": 0.16748046875,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/base-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 652.8058570931294,
+          "peak_mem_allocated_gib": 73.44795179367065,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 98.2981653213501,
+          "step1_loss": 0.9007211327552795,
+          "loss_mean": 0.8811278144518534,
+          "grad_norm_median": 0.17041015625,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/base-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 637.4165195476135,
+          "peak_mem_allocated_gib": 73.44795179367065,
+          "peak_mem_reserved_gib": 77.158203125,
+          "time_to_first_step_s": 103.69533944129944,
+          "step1_loss": 0.9007211327552795,
+          "loss_mean": 0.8812915508945783,
+          "grad_norm_median": 0.173828125,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/base-3"
+        }
+      ],
+      "head_rate": 4922.905768294259,
+      "head_repeats": [
+        4922.905768294259,
+        4926.222206780169,
+        4919.702416178208
+      ],
+      "head_time_to_first_step_s": 99.41349506378174,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 4922.905768294259,
+          "peak_mem_allocated_gib": 68.88599491119385,
+          "peak_mem_reserved_gib": 69.30859375,
+          "time_to_first_step_s": 99.34364104270935,
+          "step1_loss": 0.9007227420806885,
+          "loss_mean": 0.8802573333183924,
+          "grad_norm_median": 0.1706237643957138,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 4926.222206780169,
+          "peak_mem_allocated_gib": 68.88599491119385,
+          "peak_mem_reserved_gib": 69.328125,
+          "time_to_first_step_s": 102.33070874214172,
+          "step1_loss": 0.9007227420806885,
+          "loss_mean": 0.8802894353866577,
+          "grad_norm_median": 0.18257535248994827,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 4919.702416178208,
+          "peak_mem_allocated_gib": 68.88599491119385,
+          "peak_mem_reserved_gib": 69.30859375,
+          "time_to_first_step_s": 99.41349506378174,
+          "step1_loss": 0.9007227420806885,
+          "loss_mean": 0.8812102973461151,
+          "grad_norm_median": 0.16259999573230743,
+          "dir": "/share/halo-comp/runs/meta_official_w9/4096x1/head-3"
+        }
+      ],
+      "noise_margin": 0.02235959179317581,
+      "within_noise": false,
+      "speedup": 7.642075433704911,
+      "checks": {
+        "finite_loss": {
+          "pass": true,
+          "problems": []
+        },
+        "batch_digests": {
+          "pass": true,
+          "problems": []
+        },
+        "order": {
+          "pass": true,
+          "repeats": {}
+        },
+        "data": {
+          "pass": true,
+          "repeats": {}
+        },
+        "step1_loss": {
+          "head": [
+            0.9007227420806885,
+            0.9007227420806885,
+            0.9007227420806885
+          ],
+          "band": [
+            0.8917139214277268,
+            0.9097283440828323
+          ],
+          "outside": [],
+          "pass": true
+        },
+        "loss_band": {
+          "pass": true,
+          "outside": []
+        },
+        "loss_mean": {
+          "pass": true,
+          "outside": []
+        }
+      }
+    },
+    {
+      "point": "seq 8k, batch 1",
+      "key": "8192x1",
+      "fit_problems": [],
+      "base_fits": false,
+      "base_peak_allocated_gib": null,
+      "head_fits": true,
+      "head_peak_allocated_gib": 66.90244436264038,
+      "head_rate": 4615.404916392761,
+      "head_repeats": [
+        4615.404916392761,
+        4621.735914381904,
+        4604.118843367007
+      ],
+      "head_time_to_first_step_s": 100.82308197021484,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 4615.404916392761,
+          "peak_mem_allocated_gib": 66.90244436264038,
+          "peak_mem_reserved_gib": 67.158203125,
+          "time_to_first_step_s": 100.98666167259216,
+          "step1_loss": 0.9142237901687622,
+          "loss_mean": 0.8738838161031405,
+          "grad_norm_median": 0.12037021294236183,
+          "dir": "/share/halo-comp/runs/meta_official_w9/8192x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 4621.735914381904,
+          "peak_mem_allocated_gib": 66.90244436264038,
+          "peak_mem_reserved_gib": 67.158203125,
+          "time_to_first_step_s": 100.82308197021484,
+          "step1_loss": 0.9142237901687622,
+          "loss_mean": 0.8743707910180092,
+          "grad_norm_median": 0.12253808602690697,
+          "dir": "/share/halo-comp/runs/meta_official_w9/8192x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 4604.118843367007,
+          "peak_mem_allocated_gib": 66.90244436264038,
+          "peak_mem_reserved_gib": 67.916015625,
+          "time_to_first_step_s": 98.36273002624512,
+          "step1_loss": 0.9142237901687622,
+          "loss_mean": 0.8743581747015318,
+          "grad_norm_median": 0.1480311155319214,
+          "dir": "/share/halo-comp/runs/meta_official_w9/8192x1/head-3"
+        }
+      ]
+    },
+    {
+      "point": "seq 16k, batch 1",
+      "key": "16384x1",
+      "fit_problems": [],
+      "base_fits": false,
+      "base_peak_allocated_gib": null,
+      "head_fits": true,
+      "head_peak_allocated_gib": 65.46213293075562,
+      "head_rate": 3855.5716220611316,
+      "head_repeats": [
+        3848.366297247465,
+        3855.5716220611316,
+        3857.2859592036266
+      ],
+      "head_time_to_first_step_s": 106.36933207511902,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 3848.366297247465,
+          "peak_mem_allocated_gib": 65.46213293075562,
+          "peak_mem_reserved_gib": 67.32421875,
+          "time_to_first_step_s": 111.14548778533936,
+          "step1_loss": 0.9281129837036133,
+          "loss_mean": 0.8652950500448545,
+          "grad_norm_median": 0.13019490987062454,
+          "dir": "/share/halo-comp/runs/meta_official_w9/16384x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 3855.5716220611316,
+          "peak_mem_allocated_gib": 65.46213293075562,
+          "peak_mem_reserved_gib": 67.2890625,
+          "time_to_first_step_s": 106.36933207511902,
+          "step1_loss": 0.9281129837036133,
+          "loss_mean": 0.8650396863619486,
+          "grad_norm_median": 0.10705439001321793,
+          "dir": "/share/halo-comp/runs/meta_official_w9/16384x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 3857.2859592036266,
+          "peak_mem_allocated_gib": 65.46213293075562,
+          "peak_mem_reserved_gib": 67.23046875,
+          "time_to_first_step_s": 102.87419772148132,
+          "step1_loss": 0.9281129837036133,
+          "loss_mean": 0.8654017895460129,
+          "grad_norm_median": 0.08877123147249222,
+          "dir": "/share/halo-comp/runs/meta_official_w9/16384x1/head-3"
+        }
+      ]
+    },
+    {
+      "point": "seq 32k, batch 1",
+      "key": "32768x1",
+      "fit_problems": [],
+      "base_fits": false,
+      "base_peak_allocated_gib": null,
+      "head_fits": true,
+      "head_peak_allocated_gib": 57.15794038772583,
+      "head_rate": 3387.6492177156447,
+      "head_repeats": [
+        3387.6492177156447,
+        3386.508967847293,
+        3387.7432787610437
+      ],
+      "head_time_to_first_step_s": 108.98052334785461,
+      "head_launches": [
+        {
+          "tokens_per_second_per_gpu": 3387.6492177156447,
+          "peak_mem_allocated_gib": 57.15794038772583,
+          "peak_mem_reserved_gib": 64.5234375,
+          "time_to_first_step_s": 110.2579402923584,
+          "step1_loss": 0.9300109148025513,
+          "loss_mean": 0.8622007941206297,
+          "grad_norm_median": 0.1009097695350647,
+          "dir": "/share/halo-comp/runs/meta_official_w9/32768x1/head-1"
+        },
+        {
+          "tokens_per_second_per_gpu": 3386.508967847293,
+          "peak_mem_allocated_gib": 57.15794038772583,
+          "peak_mem_reserved_gib": 64.859375,
+          "time_to_first_step_s": 108.98052334785461,
+          "step1_loss": 0.9300109148025513,
+          "loss_mean": 0.8627441947658857,
+          "grad_norm_median": 0.12725042551755905,
+          "dir": "/share/halo-comp/runs/meta_official_w9/32768x1/head-2"
+        },
+        {
+          "tokens_per_second_per_gpu": 3387.7432787610437,
+          "peak_mem_allocated_gib": 57.15794038772583,
+          "peak_mem_reserved_gib": 65.26953125,
+          "time_to_first_step_s": 108.28159046173096,
+          "step1_loss": 0.9300109148025513,
+          "loss_mean": 0.8621835758288702,
+          "grad_norm_median": 0.09707722067832947,
+          "dir": "/share/halo-comp/runs/meta_official_w9/32768x1/head-3"
+        }
+      ]
+    }
+  ],
+  "verdict": {
+    "gain": 5.113466129341488,
+    "points_measured": 5,
+    "points_outside_noise": 5,
+    "points_fit_on_head_only": [
+      "seq 8k, batch 1",
+      "seq 16k, batch 1",
+      "seq 32k, batch 1"
+    ],
+    "failed": [],
+    "pass": true
+  },
+  "wall_seconds": 10980.5
+}
